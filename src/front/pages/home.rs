@@ -8,7 +8,7 @@ use crate::front::ai::AiAllowedOrigins;
 use crate::front::modules::module_holder::{ModuleHolder, ModuleHolderEpoch};
 use crate::front::utils::all_front_enum::{AllFrontErrorEnum, AllFrontLoginEnum, AllFrontUIEnum};
 use crate::front::utils::dialog::{DialogActionStyle, DialogData, DialogManager};
-use crate::front::utils::toaster_helpers::{toastingErr, toastingSuccess};
+use crate::front::utils::toaster_helpers::{applicationOwner_get, applicationTask_spawn, toastingErr, toastingSuccess};
 use crate::front::utils::translate::{Translate, TranslateText};
 use crate::front::utils::users_data::{ClientCryptoContext, ClientState};
 use crate::{HWebTrace};
@@ -22,7 +22,6 @@ use leptos::prelude::{
 use leptos::{component, island, view, IntoView};
 use leptos_router::{hooks, NavigateOptions};
 use leptos::logging::log;
-use leptos::task::spawn_local;
 use leptos_use::use_interval_fn;
 use strum::IntoEnumIterator;
 use crate::api::modules::components::ModuleID;
@@ -368,6 +367,7 @@ fn editMode_AddBlock(dialogManager: DialogManager, lifecycleEpoch: ModuleHolderE
 
 fn user_disconnected(navigate: impl Fn(&str, NavigateOptions) + Clone + 'static, toaster: ToasterContext, clientState: ClientState, dialogManager: DialogManager, withToaster: bool) -> impl Fn(()) -> bool + Clone
 {
+	let applicationOwner = applicationOwner_get();
 	return move |_| {
 		ModuleHolder::lifecycle_close();
 		dialogManager.clear();
@@ -375,7 +375,7 @@ fn user_disconnected(navigate: impl Fn(&str, NavigateOptions) + Clone + 'static,
 		let toaster = toaster.clone();
 		let clientState = clientState.clone();
 		// Logout owns only App-level contexts and must finish after the ModuleHolder Owner is closed.
-		spawn_local(async move {
+		applicationTask_spawn(applicationOwner.clone(), async move {
 			let disconnectError = ClientCryptoContext::logout().await;
 			let storageClearFailed = clientState.local_clear().is_err();
 

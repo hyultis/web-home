@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use leptoaster::{ToastBuilder, ToastLevel, ToasterContext};
-use leptos::prelude::{expect_context, provide_context, Owner, WeakOwner};
+use leptos::prelude::{expect_context, provide_context, use_context, Owner, WeakOwner};
+use leptos::reactive::spawn_local_scoped;
+use leptos::task::spawn_local;
 use crate::api::IsToastable;
 use crate::front::utils::all_front_enum::AllFrontErrorEnum;
 use crate::front::utils::fluent::FluentManager::FluentManager;
@@ -15,6 +17,21 @@ pub(crate) fn toasterOwner_provide()
 {
 	let owner = Owner::current().expect("ToasterOwner requires a reactive owner");
 	provide_context(ToasterOwner(owner.downgrade()));
+}
+
+/// Runs a task that must outlive the current route while keeping access to the application contexts.
+pub(crate) fn applicationTask_spawn(applicationOwner: Option<Owner>, task: impl Future<Output = ()> + 'static)
+{
+	match applicationOwner
+	{
+		Some(owner) => owner.with(|| spawn_local_scoped(task)),
+		None => spawn_local(task),
+	}
+}
+
+pub(crate) fn applicationOwner_get() -> Option<Owner>
+{
+	return use_context::<ToasterOwner>().and_then(|toasterOwner| toasterOwner.0.upgrade());
 }
 
 fn toastingPush(toaster: &ToasterContext, toasterOwner: ToasterOwner, toast: ToastBuilder)

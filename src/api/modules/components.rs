@@ -11,6 +11,9 @@ pub struct ModuleID
 impl ModuleID
 {
 	#[cfg(feature = "ssr")]
+	const MAXIMUM_BYTES: usize = 512;
+
+	#[cfg(feature = "ssr")]
 	pub fn new() -> Self
 	{
 		Self {
@@ -23,6 +26,16 @@ impl ModuleID
 		Self {
 			id: uuid::Uuid::new_v4().to_string(),
 		}
+	}
+
+	/// The id is one segment of a configuration path: a separator would create nested levels,
+	/// which the configuration store walks recursively.
+	#[cfg(feature = "ssr")]
+	pub(crate) fn isValid(&self) -> bool
+	{
+		return !self.id.is_empty()
+			&& self.id.len() <= Self::MAXIMUM_BYTES
+			&& !self.id.chars().any(|character| character == '/' || character.is_control());
 	}
 }
 
@@ -46,6 +59,7 @@ pub enum ModuleErrors
 {
 	ConfigError(Hconfig::Errors),
 	SavedIsNewer,
+	InvalidId,
 	Empty
 }
 
@@ -107,6 +121,10 @@ impl ModuleContent
 		use Hconfig::tinyjson::JsonValue;
 		use Htrace::HTrace;
 
+		if (!self.id.isValid())
+		{
+			return Err(ModuleErrors::InvalidId);
+		}
 		let mut moduleRoot = config.value_get_mut(&self.getModulePath());
 		let lasttimestamp = match moduleRoot.as_mut()
 		{
@@ -142,6 +160,10 @@ impl ModuleContent
 	{
 		use Hconfig::tinyjson::JsonValue;
 
+		if (!self.id.isValid())
+		{
+			return Err(ModuleErrors::InvalidId);
+		}
 		let Some(JsonValue::Object(ref content)) = config.value_get(&self.getModulePath()) else {return Err(ModuleErrors::Empty)};
 
 		self.timestamp = Self::timestamp_getFromValue(content.get("timestamp"));
@@ -176,6 +198,10 @@ impl ModuleContent
 	pub fn remove(config: &mut Hconfig::HConfig::HConfig, name: ModuleID) -> bool
 	{
 		use Hconfig::tinyjson::JsonValue;
+		if (!name.isValid())
+		{
+			return false;
+		}
 		let modulePath = Self::getModulePathNamed(&name.id);
 		let Some(JsonValue::Object(_)) = config.value_get(&modulePath) else {return false};
 
@@ -226,6 +252,10 @@ impl ModuleContent
 	{
 		use Hconfig::tinyjson::JsonValue;
 
+		if (!id.isValid())
+		{
+			return Err(ModuleErrors::InvalidId);
+		}
 		let modulePath = Self::getModulePathNamed(&id.id);
 		let Some(JsonValue::Object(_)) = config.value_get(&modulePath) else {return Err(ModuleErrors::Empty)};
 		config.value_set(&format!("{}/content",modulePath),JsonValue::String(content));
@@ -264,7 +294,20 @@ mod tests
 {
 	use Hconfig::tinyjson::JsonValue;
 
-	use super::ModuleContent;
+	use super::{ModuleContent,ModuleID};
+
+	#[test]
+	fn moduleId_isOneBoundedPathSegment()
+	{
+		for id in ["AI_CONFIG","0d9c1c52-6a4b-4b52-8f5e-2f7f0f3f8d11"]
+		{
+			assert!(ModuleID {id: id.to_string()}.isValid());
+		}
+		for id in ["".to_string(),"a/b".to_string(),"a/".repeat(30_000),"a\nb".to_string(),"a".repeat(513)]
+		{
+			assert!(!ModuleID {id}.isValid());
+		}
+	}
 
 	#[test]
 	fn timestampRead_acceptsStringAndNumber()

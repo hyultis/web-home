@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
+use async_lock::{Mutex as AsyncMutex, MutexGuardArc, Semaphore};
 use argon2::Config;
 use base64ct::{Base64, Encoding};
 use Hconfig::Errors;
@@ -452,7 +452,15 @@ impl AccountAttemptRegistry
 
 		if (!attempts.contains_key(identity) && attempts.len() >= Self::MAX_TRACKED_ACCOUNTS)
 		{
-			return Ok(Some(now.saturating_add(policy.resetSeconds_get())));
+			// Untracked accounts would get unlimited attempts: the least useful entry makes room,
+			// an account still unlocked first, then the oldest one.
+			let evicted = attempts.iter()
+				.min_by_key(|(_, state)| (state.lockedUntil_get(policy).is_some(),state.lastAttempt))
+				.map(|(evictedIdentity,_)| evictedIdentity.clone());
+			if let Some(evicted) = evicted
+			{
+				attempts.remove(&evicted);
+			}
 		}
 
 		let state = attempts.get(identity).copied().unwrap_or_default()
@@ -487,6 +495,24 @@ impl CredentialVerifier
 	const FORMAT_PREFIX: &'static str = "$argon2";
 	const DUMMY_CREDENTIAL: &'static [u8] = b"webhome-dummy-credential";
 	const DUMMY_SALT: &'static [u8] = b"webhome-dummy-salt";
+	const COMPUTE_CONCURRENCY_MAX: usize = 4;
+	const COMPUTE_WAIT_MAX: Duration = Duration::from_secs(10);
+
+	/// Every Argon2 computation goes through here: each one costs about 19 MiB and is reachable
+	/// without authentication. The permit follows the computation even if the request is dropped.
+	async fn compute<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, UserBackHelperError>
+	{
+		static CONCURRENCY: Semaphore = Semaphore::new(CredentialVerifier::COMPUTE_CONCURRENCY_MAX);
+
+		let permit = tokio::time::timeout(Self::COMPUTE_WAIT_MAX,CONCURRENCY.acquire()).await
+			.map_err(|_| UserBackHelperError::CredentialVerifierError("credential computations are saturated".to_string()))?;
+		return tokio::task::spawn_blocking(move || {
+			let _permit = permit;
+			return work();
+		})
+			.await
+			.map_err(|err| UserBackHelperError::CredentialVerifierError(err.to_string()));
+	}
 
 	fn credential_isValid(credential: &str) -> bool
 	{
@@ -497,11 +523,10 @@ impl CredentialVerifier
 	{
 		let salt = generate_salt_raw()
 			.map_err(|err| UserBackHelperError::CredentialVerifierError(err.to_string()))?;
-		return tokio::task::spawn_blocking(move || {
+		return Self::compute(move || {
 			argon2::hash_encoded(credential.as_bytes(), &salt, &Config::default())
 		})
-			.await
-			.map_err(|err| UserBackHelperError::CredentialVerifierError(err.to_string()))?
+			.await?
 			.map_err(|err| UserBackHelperError::CredentialVerifierError(err.to_string()));
 	}
 
@@ -509,11 +534,10 @@ impl CredentialVerifier
 	{
 		if (storedVerifier.starts_with(Self::FORMAT_PREFIX))
 		{
-			let valid = tokio::task::spawn_blocking(move || {
+			let valid = Self::compute(move || {
 				return argon2::verify_encoded(&storedVerifier, credential.as_bytes()).unwrap_or(false);
 			})
-				.await
-				.map_err(|err| UserBackHelperError::CredentialVerifierError(err.to_string()))?;
+				.await?;
 			return Ok(if valid { CredentialVerification::Current } else { CredentialVerification::Invalid });
 		}
 
@@ -530,7 +554,7 @@ impl CredentialVerifier
 	{
 		static DUMMY_VERIFIER: OnceLock<String> = OnceLock::new();
 
-		tokio::task::spawn_blocking(move || -> Result<(), argon2::Error> {
+		Self::compute(move || -> Result<(), argon2::Error> {
 			if let Some(verifier) = DUMMY_VERIFIER.get()
 			{
 				let _ = argon2::verify_encoded(verifier, credential.as_bytes())?;
@@ -541,8 +565,7 @@ impl CredentialVerifier
 			let _ = DUMMY_VERIFIER.set(verifier);
 			return Ok(());
 		})
-			.await
-			.map_err(|err| UserBackHelperError::CredentialVerifierError(err.to_string()))?
+			.await?
 			.map_err(|err| UserBackHelperError::CredentialVerifierError(err.to_string()))?;
 		return Ok(());
 	}
@@ -579,7 +602,6 @@ impl UserBackHelper
 	const ROTATION_CONTENT_MAXIMUM_BYTES: usize = 16 * 1024 * 1024;
 	const ROTATION_TOTAL_MAXIMUM_BYTES: usize = 64 * 1024 * 1024;
 	const ROTATION_MODULE_MAXIMUM: usize = 4_096;
-	const ROTATION_MODULE_ID_MAXIMUM_BYTES: usize = 512;
 
 	pub(super) fn generatedId_isValid(generatedId: &str) -> bool
 	{
@@ -647,6 +669,11 @@ impl UserBackHelper
 		}
 
 		let _guard = UserMutationRegistry::singleton().lock_get(&identity)?.lock_arc().await;
+		// Simultaneous attempts wait here: the ones recorded meanwhile may have locked the account.
+		if let Some(lockedUntil) = AccountAttemptRegistry::singleton().lockedUntil_get(&identity, LOGIN_ATTEMPT_POLICY, now)?
+		{
+			return Err(UserBackHelperError::LoginError(LoginStatusErrors::LOCKED(lockedUntil)));
+		}
 		let mut config = match Self::getUserConfigFromIdentity(&identity, false)
 		{
 			Ok(config) => config,
@@ -947,8 +974,7 @@ impl UserBackHelper
 		let mut totalBytes = 0usize;
 		for content in contents
 		{
-			if (content.id.id.is_empty()
-				|| content.id.id.len() > Self::ROTATION_MODULE_ID_MAXIMUM_BYTES
+			if (!content.id.isValid()
 				|| content.content.is_empty()
 				|| content.content.len() > Self::ROTATION_CONTENT_MAXIMUM_BYTES
 				|| !ids.insert(content.id.clone()))
@@ -1137,6 +1163,32 @@ mod tests
 			HConfigManager::singleton().confPath_set(self.previousPath.clone());
 			let _ = std::fs::remove_dir_all(&self.testPath);
 		}
+	}
+
+	#[test]
+	fn accountRegistry_fullStillTracksNewAccountsAndKeepsLockedOnes()
+	{
+		let registry = AccountAttemptRegistry::default();
+		let locked = UserConfigIdentity("locked".to_string());
+		for _ in 0..3
+		{
+			registry.attempt_record(&locked,LOGIN_ATTEMPT_POLICY,1_000).unwrap();
+		}
+		for index in 1..AccountAttemptRegistry::MAX_TRACKED_ACCOUNTS
+		{
+			registry.attempts.lock().unwrap().insert(
+				UserConfigIdentity(index.to_string()),AttemptState {attempts: 1,lastAttempt: 1_001},
+			);
+		}
+		let newcomer = UserConfigIdentity("newcomer".to_string());
+		for _ in 0..2
+		{
+			assert_eq!(registry.attempt_record(&newcomer,LOGIN_ATTEMPT_POLICY,1_002).unwrap(),None);
+		}
+
+		assert!(registry.attempt_record(&newcomer,LOGIN_ATTEMPT_POLICY,1_002).unwrap().is_some());
+		assert!(registry.lockedUntil_get(&locked,LOGIN_ATTEMPT_POLICY,1_002).unwrap().is_some());
+		assert_eq!(registry.attempts.lock().unwrap().len(),AccountAttemptRegistry::MAX_TRACKED_ACCOUNTS);
 	}
 
 	fn validGeneratedId_get() -> String
@@ -1843,6 +1895,41 @@ mod tests
 			let verifier: String = config.value_get(CredentialVerifier::CONFIG_FIELD).unwrap().try_into().unwrap();
 			assert_eq!(CredentialVerifier::verify(verifier,oldCredential).await.unwrap(),CredentialVerification::Current);
 			assert_eq!(ModuleContent::retrieveAll(&config).unwrap()[0].content,"concurrent-ciphertext");
+		});
+	}
+
+	#[test]
+	fn simultaneousLogins_doNotExceedTheAttemptLimit()
+	{
+		let runtime = tokio::runtime::Runtime::new().unwrap();
+		runtime.block_on(async {
+			let _configPath = ConfigPathGuard::new();
+			let generatedId = Base64::encode_string(&[93u8; 32]);
+			let identity = UserConfigIdentity::fromGeneratedId(&generatedId).unwrap();
+			let store = Arc::new(MemoryStore::default());
+			let attempts = (0..12).map(|_| {
+				return tokio::spawn(UserBackHelper::loginCheckAndCreateFromSession(
+					generatedId.clone(),
+					validCredential_get(),
+					"test-credential-salt".to_string(),
+					Session::new(None,store.clone(),None),
+					1_000,
+				));
+			}).collect::<Vec<_>>();
+			let mut verified = 0;
+			for attempt in attempts
+			{
+				match attempt.await.unwrap()
+				{
+					Err(UserBackHelperError::LoginError(LoginStatusErrors::LOCKED(_))) => {},
+					Err(UserBackHelperError::LoginError(_)) => verified += 1,
+					result => panic!("unexpected login result: {result:?}"),
+				}
+			}
+			AccountAttemptRegistry::singleton().clear(&identity).unwrap();
+
+			// The third verified attempt already answers that the account is locked.
+			assert_eq!(verified,2);
 		});
 	}
 

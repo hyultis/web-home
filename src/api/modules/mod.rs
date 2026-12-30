@@ -146,6 +146,11 @@ pub async fn API_modules_update(contents: Vec<ModuleContent>, overwrite:bool) ->
 	let mut mutation = AuthenticatedUser::mutation_begin().await.map_err(ModuleApiError::fromUserBackError)?;
 	let config = mutation.config_getMut();
 	let mut returning = HashMap::new();
+	if (contents.iter().any(|content| !content.id.isValid()))
+	{
+		// Checked before the first write: a rejected batch must not be partially saved.
+		return Err(ModuleApiError::fromModuleError(ModuleErrors::InvalidId));
+	}
 
 	for mut content in contents {
 		match content.update(config,overwrite) {

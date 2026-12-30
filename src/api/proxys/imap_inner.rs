@@ -47,6 +47,7 @@ impl ImapLimits
 	const MAIL_AI_PART_MAXIMUM_BYTES: usize = 128 * 1024;
 	const MAIL_AI_STRUCTURE_PART_MAXIMUM: usize = 128;
 	const MAIL_AI_STRUCTURE_DEPTH_MAXIMUM: usize = 16;
+	const MAIL_CONTENT_TYPE_MAXIMUM: usize = 256;
 	const MAIL_HEADER_MAXIMUM: usize = 100;
 	const MAIL_RENDERED_CONTENT_MAXIMUM_BYTES: usize = 24 * 1024 * 1024;
 	const MAIL_RENDERED_INLINE_MAXIMUM_BYTES: usize = 8 * 1024 * 1024;
@@ -820,7 +821,7 @@ impl ImapMailParser
 			{
 				return Err(ImapError::RESOURCE_LIMIT);
 			}
-			if let Ok(parsed) = parse_mail(header)
+			if let Ok(parsed) = Self::mail_parse(header)
 			{
 				mailData.subject = parsed.headers.get_first_value("Subject");
 				mailData.from = parsed.headers.get_first_value("From").unwrap_or_default();
@@ -841,7 +842,7 @@ impl ImapMailParser
 				}
 				if (!body.is_empty())
 				{
-					let parsed = parse_mail(body).map_err(|_| ImapError::MAIL_NOT_FOUND)?;
+					let parsed = Self::mail_parse(body)?;
 					mailData.subject = parsed.headers.get_first_value("Subject").or(mailData.subject);
 					mailData.from = parsed.headers.get_first_value("From").unwrap_or(mailData.from);
 					mailData.to = parsed.headers.get_first_value("To").unwrap_or(mailData.to);
@@ -855,6 +856,24 @@ impl ImapMailParser
 			mailData.date = date.timestamp();
 		}
 		return Ok(mailData);
+	}
+
+	/// `parse_mail` recurses into nested multiparts without any limit, up to a stack overflow that
+	/// stops the whole server. Each level needs its own `Content-Type` header, always at the start
+	/// of a line, so their number bounds the depth.
+	fn mail_parse(raw: &[u8]) -> Result<ParsedMail<'_>, ImapError>
+	{
+		const HEADER_NAME: &[u8] = b"content-type:";
+
+		let contentTypes = raw.split(|byte| *byte == b'\n')
+			.filter(|line| line.get(..HEADER_NAME.len()).is_some_and(|name| name.eq_ignore_ascii_case(HEADER_NAME)))
+			.take(ImapLimits::MAIL_CONTENT_TYPE_MAXIMUM + 1)
+			.count();
+		if (contentTypes > ImapLimits::MAIL_CONTENT_TYPE_MAXIMUM)
+		{
+			return Err(ImapError::RESOURCE_LIMIT);
+		}
+		return parse_mail(raw).map_err(|_| ImapError::MAIL_NOT_FOUND);
 	}
 
 	fn bodyContent_apply(mailData: &mut ImapMail, root: &ParsedMail) -> Result<(), ImapError>
@@ -1553,6 +1572,39 @@ mod tests
 			assert!(content.is_char_boundary(content.len()));
 			assert!(content.ends_with("[WebHome: email content truncated at 64 KiB]"));
 		}
+
+	fn nestedMail_get(depth: usize) -> String
+	{
+		let mut raw = String::new();
+		for level in 0..depth
+		{
+			raw.push_str(&format!("cOnTent-Type: multipart/mixed; boundary=b{level}x\r\n\r\n--b{level}x\r\n"));
+		}
+		return raw + "\r\nend";
+	}
+
+	#[test]
+	fn mailParser_boundsNestedMultipartsBeforeRecursing()
+	{
+		let accepted = nestedMail_get(ImapLimits::MAIL_CONTENT_TYPE_MAXIMUM);
+		let mut depth = 0;
+		let parsed = ImapMailParser::mail_parse(accepted.as_bytes()).unwrap();
+		let mut current = &parsed;
+		while let Some(next) = current.subparts.first()
+		{
+			depth += 1;
+			current = next;
+		}
+		assert_eq!(depth,ImapLimits::MAIL_CONTENT_TYPE_MAXIMUM);
+
+		for depth in [ImapLimits::MAIL_CONTENT_TYPE_MAXIMUM + 1,100_000]
+		{
+			assert!(matches!(
+				ImapMailParser::mail_parse(nestedMail_get(depth).as_bytes()),
+				Err(ImapError::RESOURCE_LIMIT),
+			));
+		}
+	}
 
 	#[test]
 	fn mailParser_extractsTextWithoutRecursiveTraversal()

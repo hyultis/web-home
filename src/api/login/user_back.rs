@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use async_lock::{Mutex as AsyncMutex, MutexGuardArc, Semaphore};
@@ -371,12 +371,6 @@ struct SessionAttempts
 
 impl SessionAttempts
 {
-	async fn current(policy: AttemptPolicy) -> Result<Self, UserBackHelperError>
-	{
-		let session = extract::<Session>().await.map_err(UserBackHelperError::ServerError)?;
-		return Self::fromSession(session, policy, OffsetDateTime::now_utc().unix_timestamp()).await;
-	}
-
 	async fn fromSession(session: Session, policy: AttemptPolicy, now: i64) -> Result<Self, UserBackHelperError>
 	{
 		let storedState = session.get::<AttemptState>(policy.sessionKey).await
@@ -437,8 +431,9 @@ impl RegistrationLimiter
 		return SINGLETON.get_or_init(Self::default);
 	}
 
-	/// Counts one registration, or returns when the next one becomes possible.
-	fn registration_reserve(&self, now: i64) -> Option<i64>
+	/// Returns when the next registration becomes possible once the limit is reached, whether or
+	/// not this one would create an account; only a creation is counted.
+	fn registration_admit(&self, now: i64, isCreation: bool) -> Option<i64>
 	{
 		let mut registrations = self.registrations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 		while (registrations.front().is_some_and(|oldest| oldest.saturating_add(Self::WINDOW_SECONDS) <= now))
@@ -449,20 +444,58 @@ impl RegistrationLimiter
 		{
 			return registrations.front().map(|oldest| oldest.saturating_add(Self::WINDOW_SECONDS));
 		}
-		registrations.push_back(now);
+		if (isCreation)
+		{
+			registrations.push_back(now);
+		}
 		return None;
 	}
 }
 
+type AccountAttempts = HashMap<UserConfigIdentity, AttemptState>;
+
+/// Anyone can fill the counters of identities without an account: they are kept apart, so that
+/// making room for them never forgets the attempts made on a real account.
 #[derive(Default)]
 struct AccountAttemptRegistry
 {
-	attempts: Mutex<HashMap<UserConfigIdentity, AttemptState>>,
+	attempts: Mutex<AccountAttemptCounters>,
+}
+
+#[derive(Default)]
+struct AccountAttemptCounters
+{
+	/// Never evicted: bounded by the number of accounts.
+	accounts: AccountAttempts,
+	unknown: AccountAttempts,
+}
+
+impl AccountAttemptCounters
+{
+	fn expired_remove(&mut self, policy: AttemptPolicy, now: i64)
+	{
+		for attempts in [&mut self.accounts,&mut self.unknown]
+		{
+			attempts.retain(|_, state| state.active_get(policy, now) != AttemptState::default());
+		}
+	}
+
+	/// An identity tracked before its account was created stays in `unknown` until its next failure.
+	fn state_get(&self, identity: &UserConfigIdentity) -> AttemptState
+	{
+		return self.accounts.get(identity).or_else(|| self.unknown.get(identity)).copied().unwrap_or_default();
+	}
+
+	fn remove(&mut self, identity: &UserConfigIdentity)
+	{
+		self.accounts.remove(identity);
+		self.unknown.remove(identity);
+	}
 }
 
 impl AccountAttemptRegistry
 {
-	const MAX_TRACKED_ACCOUNTS: usize = 10_000;
+	const UNKNOWN_IDENTITY_MAXIMUM: usize = 10_000;
 
 	fn singleton() -> &'static Self
 	{
@@ -470,46 +503,50 @@ impl AccountAttemptRegistry
 		return SINGLETON.get_or_init(Self::default);
 	}
 
-	fn lockedUntil_get(&self, identity: &UserConfigIdentity, policy: AttemptPolicy, now: i64) -> Result<Option<i64>, UserBackHelperError>
+	fn counters_lock(&self) -> Result<MutexGuard<'_, AccountAttemptCounters>, UserBackHelperError>
 	{
-		let mut attempts = self.attempts.lock()
-			.map_err(|_| UserBackHelperError::SessionError("account attempt registry lock poisoned".to_string()))?;
-		attempts.retain(|_, state| state.active_get(policy, now) != AttemptState::default());
-		let state = attempts.get(identity).copied().unwrap_or_default().active_get(policy, now);
-		return Ok(state.lockedUntil_get(policy));
+		return self.attempts.lock()
+			.map_err(|_| UserBackHelperError::SessionError("account attempt registry lock poisoned".to_string()));
 	}
 
-	fn attempt_record(&self, identity: &UserConfigIdentity, policy: AttemptPolicy, now: i64) -> Result<Option<i64>, UserBackHelperError>
+	fn lockedUntil_get(&self, identity: &UserConfigIdentity, policy: AttemptPolicy, now: i64) -> Result<Option<i64>, UserBackHelperError>
 	{
-		let mut attempts = self.attempts.lock()
-			.map_err(|_| UserBackHelperError::SessionError("account attempt registry lock poisoned".to_string()))?;
-		attempts.retain(|_, state| state.active_get(policy, now) != AttemptState::default());
+		let mut counters = self.counters_lock()?;
+		counters.expired_remove(policy, now);
+		return Ok(counters.state_get(identity).lockedUntil_get(policy));
+	}
 
-		if (!attempts.contains_key(identity) && attempts.len() >= Self::MAX_TRACKED_ACCOUNTS)
+	fn attempt_record(&self, identity: &UserConfigIdentity, accountExists: bool, policy: AttemptPolicy, now: i64) -> Result<Option<i64>, UserBackHelperError>
+	{
+		let mut counters = self.counters_lock()?;
+		counters.expired_remove(policy, now);
+		let state = counters.state_get(identity).attemptRecorded_get(now);
+		counters.remove(identity);
+
+		if (accountExists)
 		{
-			// Untracked accounts would get unlimited attempts: the least useful entry makes room,
-			// an account still unlocked first, then the oldest one.
-			let evicted = attempts.iter()
-				.min_by_key(|(_, state)| (state.lockedUntil_get(policy).is_some(),state.lastAttempt))
+			counters.accounts.insert(identity.clone(), state);
+			return Ok(state.lockedUntil_get(policy));
+		}
+		if (counters.unknown.len() >= Self::UNKNOWN_IDENTITY_MAXIMUM)
+		{
+			// The oldest one, locked or not: an identity just tried has to keep its counter like
+			// a real account does, otherwise the answers would tell them apart.
+			let evicted = counters.unknown.iter()
+				.min_by_key(|(_, state)| state.lastAttempt)
 				.map(|(evictedIdentity,_)| evictedIdentity.clone());
 			if let Some(evicted) = evicted
 			{
-				attempts.remove(&evicted);
+				counters.unknown.remove(&evicted);
 			}
 		}
-
-		let state = attempts.get(identity).copied().unwrap_or_default()
-			.active_get(policy, now)
-			.attemptRecorded_get(now);
-		attempts.insert(identity.clone(), state);
+		counters.unknown.insert(identity.clone(), state);
 		return Ok(state.lockedUntil_get(policy));
 	}
 
 	fn clear(&self, identity: &UserConfigIdentity) -> Result<(), UserBackHelperError>
 	{
-		let mut attempts = self.attempts.lock()
-			.map_err(|_| UserBackHelperError::SessionError("account attempt registry lock poisoned".to_string()))?;
-		attempts.remove(identity);
+		self.counters_lock()?.remove(identity);
 		return Ok(());
 	}
 }
@@ -653,13 +690,26 @@ impl UserBackHelper
 		{
 			return Err(UserBackHelperError::LoginError(LoginStatusErrors::SIGN_DISABLED));
 		}
+		let session = extract::<Session>().await.map_err(UserBackHelperError::ServerError)?;
+		return Self::signCheckAndCreateFromSession(
+			generatedId, hashedPwd, session, RegistrationLimiter::singleton(), OffsetDateTime::now_utc().unix_timestamp(),
+		).await;
+	}
+
+	async fn signCheckAndCreateFromSession(generatedId: String, hashedPwd: String, session: Session, limiter: &RegistrationLimiter, now: i64) -> Result<bool, UserBackHelperError>
+	{
 		if (!CredentialVerifier::credential_isValid(&hashedPwd))
 		{
 			return Err(UserBackHelperError::LoginError(LoginStatusErrors::USER_INVALID_PWD));
 		}
 
 		let identity = UserConfigIdentity::fromGeneratedId(&generatedId)?;
-		let sessionAttempts = SessionAttempts::current(SIGN_ATTEMPT_POLICY).await?;
+		let sessionAttempts = SessionAttempts::fromSession(session, SIGN_ATTEMPT_POLICY, now).await?;
+		// Before looking for the account: neither the answer nor its delay may tell whether it exists.
+		if let Some(lockedUntil) = limiter.registration_admit(now, false)
+		{
+			return Err(UserBackHelperError::LoginError(LoginStatusErrors::LOCKED(lockedUntil)));
+		}
 		let _guard = UserMutationRegistry::singleton().lock_get(&identity)?.lock_arc().await;
 		let alreadyExists = match Self::getUserConfigFromIdentity(&identity, false)
 		{
@@ -668,25 +718,33 @@ impl UserBackHelper
 			Err(error) => return Err(error),
 		};
 
-		if (alreadyExists)
+		let verifier = if (alreadyExists)
 		{
 			CredentialVerifier::dummyVerify(hashedPwd).await?;
-			let _ = sessionAttempts.attempt_record(OffsetDateTime::now_utc().unix_timestamp()).await?;
-			return Ok(false);
+			None
 		}
-
-		if let Some(lockedUntil) = RegistrationLimiter::singleton().registration_reserve(OffsetDateTime::now_utc().unix_timestamp())
+		else
+		{
+			Some(CredentialVerifier::create(hashedPwd).await?)
+		};
+		// Simultaneous registrations may have reached the limit meanwhile: same answer in both cases.
+		if let Some(lockedUntil) = limiter.registration_admit(now, !alreadyExists)
 		{
 			return Err(UserBackHelperError::LoginError(LoginStatusErrors::LOCKED(lockedUntil)));
 		}
-		let verifier = CredentialVerifier::create(hashedPwd).await?;
+		let Some(verifier) = verifier
+		else
+		{
+			let _ = sessionAttempts.attempt_record(now).await?;
+			return Ok(false);
+		};
 		// Opening it creates the file: only once the registration is accepted.
 		let mut config = Self::getUserConfigFromIdentity(&identity, true)?;
 		config.value_set("dateSignUp", JsonValue::String(format!("{}", OffsetDateTime::now_utc())));
 		config.value_set(CredentialVerifier::CONFIG_FIELD, JsonValue::String(verifier));
 		Self::credentialVersion_set(&mut config,0);
 		config.file_save().map_err(UserBackHelperError::HConfigError)?;
-		let _ = sessionAttempts.attempt_record(OffsetDateTime::now_utc().unix_timestamp()).await?;
+		let _ = sessionAttempts.attempt_record(now).await?;
 		return Ok(true);
 	}
 
@@ -725,7 +783,7 @@ impl UserBackHelper
 			Err(UserBackHelperError::LoginError(LoginStatusErrors::USER_NOT_FOUND)) =>
 			{
 				CredentialVerifier::dummyVerify(hashedPwd).await?;
-				return Err(UserBackHelperError::LoginError(Self::loginFailure_record(&sessionAttempts, &identity, now).await?));
+				return Err(UserBackHelperError::LoginError(Self::loginFailure_record(&sessionAttempts, &identity, false, now).await?));
 			},
 			Err(error) => return Err(error),
 		};
@@ -733,7 +791,7 @@ impl UserBackHelper
 		let Some(configVerifier) = config.value_get(CredentialVerifier::CONFIG_FIELD) else
 		{
 			CredentialVerifier::dummyVerify(hashedPwd).await?;
-			return Err(UserBackHelperError::LoginError(Self::loginFailure_record(&sessionAttempts, &identity, now).await?));
+			return Err(UserBackHelperError::LoginError(Self::loginFailure_record(&sessionAttempts, &identity, true, now).await?));
 		};
 		let configVerifier: String = configVerifier.try_into().unwrap_or_default();
 
@@ -741,7 +799,7 @@ impl UserBackHelper
 		{
 			CredentialVerification::Invalid =>
 			{
-				return Err(UserBackHelperError::LoginError(Self::loginFailure_record(&sessionAttempts, &identity, now).await?));
+				return Err(UserBackHelperError::LoginError(Self::loginFailure_record(&sessionAttempts, &identity, true, now).await?));
 			},
 			CredentialVerification::Legacy =>
 			{
@@ -1108,10 +1166,10 @@ impl UserBackHelper
 		};
 	}
 
-	async fn loginFailure_record(sessionAttempts: &SessionAttempts, identity: &UserConfigIdentity, now: i64) -> Result<LoginStatusErrors, UserBackHelperError>
+	async fn loginFailure_record(sessionAttempts: &SessionAttempts, identity: &UserConfigIdentity, accountExists: bool, now: i64) -> Result<LoginStatusErrors, UserBackHelperError>
 	{
 		let sessionLockedUntil = sessionAttempts.attempt_record(now).await?;
-		let accountLockedUntil = AccountAttemptRegistry::singleton().attempt_record(identity, LOGIN_ATTEMPT_POLICY, now)?;
+		let accountLockedUntil = AccountAttemptRegistry::singleton().attempt_record(identity, accountExists, LOGIN_ATTEMPT_POLICY, now)?;
 		let lockedUntil = sessionLockedUntil.into_iter().chain(accountLockedUntil).max();
 		return Ok(match lockedUntil
 		{
@@ -1216,38 +1274,142 @@ mod tests
 		let limiter = RegistrationLimiter::default();
 		for index in 0..RegistrationLimiter::REGISTRATION_MAXIMUM as i64
 		{
-			assert_eq!(limiter.registration_reserve(1_000 + index),None);
+			assert_eq!(limiter.registration_admit(1_000 + index,true),None);
 		}
 		let reopening = 1_000 + RegistrationLimiter::WINDOW_SECONDS;
-		assert_eq!(limiter.registration_reserve(2_000),Some(reopening));
-		assert_eq!(limiter.registration_reserve(reopening),None);
-		assert_eq!(limiter.registration_reserve(reopening),Some(reopening + 1));
+		for isCreation in [false,true]
+		{
+			assert_eq!(limiter.registration_admit(2_000,isCreation),Some(reopening));
+		}
+		// Only a creation takes the free slot.
+		for isCreation in [false,false,true]
+		{
+			assert_eq!(limiter.registration_admit(reopening,isCreation),None);
+		}
+		assert_eq!(limiter.registration_admit(reopening,false),Some(reopening + 1));
 	}
 
 	#[test]
-	fn accountRegistry_fullStillTracksNewAccountsAndKeepsLockedOnes()
+	fn signCheck_doesNotRevealExistingAccountsWhenTheLimitIsReached()
+	{
+		let runtime = tokio::runtime::Runtime::new().unwrap();
+		runtime.block_on(async {
+			let configPath = ConfigPathGuard::new();
+			let limiter = Arc::new(RegistrationLimiter::default());
+			let sign = |seed: u8| {
+				let limiter = limiter.clone();
+				return async move {
+					return UserBackHelper::signCheckAndCreateFromSession(
+						Base64::encode_string(&[seed; 32]),
+						validCredential_get(),
+						Session::new(None,Arc::new(MemoryStore::default()),None),
+						&limiter,
+						1_000,
+					).await;
+				};
+			};
+			let accountCount_get = || std::fs::read_dir(configPath.testPath.join("users")).unwrap().count();
+
+			assert!(sign(1).await.unwrap());
+			assert!(!sign(1).await.unwrap());
+			assert_eq!(limiter.registrations.lock().unwrap().len(),1);
+
+			// Two slots left for simultaneous registrations.
+			while (limiter.registrations.lock().unwrap().len() < RegistrationLimiter::REGISTRATION_MAXIMUM - 2)
+			{
+				assert_eq!(limiter.registration_admit(1_000,true),None);
+			}
+			let registrations = (10..18).map(|seed| tokio::spawn(sign(seed))).collect::<Vec<_>>();
+			let mut created = 0;
+			for registration in registrations
+			{
+				match registration.await.unwrap()
+				{
+					Ok(true) => created += 1,
+					Err(UserBackHelperError::LoginError(LoginStatusErrors::LOCKED(_))) => {},
+					result => panic!("unexpected registration result: {result:?}"),
+				}
+			}
+			assert_eq!(created,2);
+			assert_eq!(accountCount_get(),3);
+
+			for seed in [1,99]
+			{
+				assert!(matches!(
+					sign(seed).await,
+					Err(UserBackHelperError::LoginError(LoginStatusErrors::LOCKED(4_600))),
+				));
+			}
+			assert_eq!(accountCount_get(),3);
+		});
+	}
+
+	#[test]
+	fn accountRegistry_floodingItNeverForgetsARealAccount()
 	{
 		let registry = AccountAttemptRegistry::default();
-		let locked = UserConfigIdentity("locked".to_string());
-		for _ in 0..3
+		let target = UserConfigIdentity("target".to_string());
+		let flood = |round: usize| {
+			let mut counters = registry.attempts.lock().unwrap();
+			counters.unknown = (0..AccountAttemptRegistry::UNKNOWN_IDENTITY_MAXIMUM)
+				.map(|index| (UserConfigIdentity(format!("{round}-{index}")),AttemptState {attempts: 3,lastAttempt: 1_000}))
+				.collect();
+		};
+
+		for round in 0..2
 		{
-			registry.attempt_record(&locked,LOGIN_ATTEMPT_POLICY,1_000).unwrap();
+			flood(round);
+			assert_eq!(registry.attempt_record(&target,true,LOGIN_ATTEMPT_POLICY,1_000).unwrap(),None);
+			for index in 0..10
+			{
+				registry.attempt_record(&UserConfigIdentity(format!("new-{round}-{index}")),false,LOGIN_ATTEMPT_POLICY,1_001).unwrap();
+			}
 		}
-		for index in 1..AccountAttemptRegistry::MAX_TRACKED_ACCOUNTS
+		assert!(registry.attempt_record(&target,true,LOGIN_ATTEMPT_POLICY,1_002).unwrap().is_some());
+		flood(3);
+		assert!(registry.lockedUntil_get(&target,LOGIN_ATTEMPT_POLICY,1_002).unwrap().is_some());
+	}
+
+	#[test]
+	fn accountRegistry_fullStillLimitsUnknownIdentitiesLikeAccounts()
+	{
+		let registry = AccountAttemptRegistry::default();
+		for index in 0..AccountAttemptRegistry::UNKNOWN_IDENTITY_MAXIMUM
 		{
-			registry.attempts.lock().unwrap().insert(
-				UserConfigIdentity(index.to_string()),AttemptState {attempts: 1,lastAttempt: 1_001},
+			registry.attempts.lock().unwrap().unknown.insert(
+				UserConfigIdentity(index.to_string()),AttemptState {attempts: 3,lastAttempt: 1_000},
 			);
 		}
-		let newcomer = UserConfigIdentity("newcomer".to_string());
-		for _ in 0..2
-		{
-			assert_eq!(registry.attempt_record(&newcomer,LOGIN_ATTEMPT_POLICY,1_002).unwrap(),None);
-		}
+		let answers_get = |name: &str,accountExists: bool| {
+			let identity = UserConfigIdentity(name.to_string());
+			return (0..3).map(|attempt| {
+				let other = UserConfigIdentity(format!("{name}-{attempt}"));
+				registry.attempt_record(&other,false,LOGIN_ATTEMPT_POLICY,1_001).unwrap();
+				return registry.attempt_record(&identity,accountExists,LOGIN_ATTEMPT_POLICY,1_001).unwrap();
+			}).collect::<Vec<_>>();
+		};
 
-		assert!(registry.attempt_record(&newcomer,LOGIN_ATTEMPT_POLICY,1_002).unwrap().is_some());
-		assert!(registry.lockedUntil_get(&locked,LOGIN_ATTEMPT_POLICY,1_002).unwrap().is_some());
-		assert_eq!(registry.attempts.lock().unwrap().len(),AccountAttemptRegistry::MAX_TRACKED_ACCOUNTS);
+		let answers = answers_get("unknown",false);
+		assert_eq!(answers,vec![None,None,Some(1_901)]);
+		assert_eq!(answers,answers_get("account",true));
+		let counters = registry.attempts.lock().unwrap();
+		assert_eq!(counters.unknown.len(),AccountAttemptRegistry::UNKNOWN_IDENTITY_MAXIMUM);
+		assert_eq!(counters.accounts.len(),1);
+	}
+
+	#[test]
+	fn accountRegistry_keepsTheAttemptsMadeBeforeTheAccountCreation()
+	{
+		let registry = AccountAttemptRegistry::default();
+		let identity = UserConfigIdentity("created".to_string());
+		for accountExists in [false,false]
+		{
+			assert_eq!(registry.attempt_record(&identity,accountExists,LOGIN_ATTEMPT_POLICY,1_000).unwrap(),None);
+		}
+		assert!(registry.attempt_record(&identity,true,LOGIN_ATTEMPT_POLICY,1_000).unwrap().is_some());
+		assert!(registry.attempts.lock().unwrap().unknown.is_empty());
+		registry.clear(&identity).unwrap();
+		assert_eq!(registry.lockedUntil_get(&identity,LOGIN_ATTEMPT_POLICY,1_000).unwrap(),None);
 	}
 
 	fn validGeneratedId_get() -> String
@@ -1270,10 +1432,7 @@ mod tests
 		config.value_set(CredentialVerifier::CONFIG_FIELD,JsonValue::String(verifier));
 		UserBackHelper::credentialVersion_set(&mut config,0);
 		config.file_save().unwrap();
-		for content in contents
-		{
-			content.update(&mut config,true).unwrap();
-		}
+		ModuleContent::batch_update(&mut config,contents,true).unwrap();
 
 		let store = Arc::new(MemoryStore::default());
 		let sessionA = Session::new(None,store.clone(),None);
@@ -1531,9 +1690,9 @@ mod tests
 		let registry = AccountAttemptRegistry::default();
 		let identity = UserConfigIdentity::fromGeneratedId(&validGeneratedId_get()).unwrap();
 
-		assert_eq!(registry.attempt_record(&identity, LOGIN_ATTEMPT_POLICY, 1_000).unwrap(), None);
-		assert_eq!(registry.attempt_record(&identity, LOGIN_ATTEMPT_POLICY, 1_001).unwrap(), None);
-		assert_eq!(registry.attempt_record(&identity, LOGIN_ATTEMPT_POLICY, 1_002).unwrap(), Some(1_902));
+		assert_eq!(registry.attempt_record(&identity, true, LOGIN_ATTEMPT_POLICY, 1_000).unwrap(), None);
+		assert_eq!(registry.attempt_record(&identity, true, LOGIN_ATTEMPT_POLICY, 1_001).unwrap(), None);
+		assert_eq!(registry.attempt_record(&identity, true, LOGIN_ATTEMPT_POLICY, 1_002).unwrap(), Some(1_902));
 		assert_eq!(registry.lockedUntil_get(&identity, LOGIN_ATTEMPT_POLICY, 1_003).unwrap(), Some(1_902));
 		assert_eq!(registry.lockedUntil_get(&identity, LOGIN_ATTEMPT_POLICY, 1_902).unwrap(), None);
 	}
@@ -1942,7 +2101,7 @@ mod tests
 				content: "concurrent-ciphertext".to_string(),
 				..Default::default()
 			};
-			concurrent.update(&mut config,true).unwrap();
+			ModuleContent::batch_update(&mut config,vec![concurrent],true).unwrap();
 			drop(config);
 
 			assert_eq!(

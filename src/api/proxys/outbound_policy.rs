@@ -1,11 +1,11 @@
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use Hconfig::HConfigManager::HConfigManager;
 use Hconfig::tinyjson::JsonValue;
 use async_lock::{Semaphore, SemaphoreGuard};
-use imap::Connection;
-use native_tls::TlsConnector;
+use native_tls::{HandshakeError, TlsConnector, TlsStream};
 use reqwest::redirect::Policy;
 use reqwest::Client;
 use url::{Host, Url};
@@ -154,6 +154,53 @@ impl ValidatedHttpDestination
 	}
 }
 
+pub(super) type ImapConnection = TlsStream<DeadlineTcpStream>;
+
+/// TLS only returns whole records: a server sending them byte by byte renews the timeout of the
+/// socket each time, during the handshake too, so the deadline has to be enforced below TLS.
+#[derive(Debug)]
+pub(super) struct DeadlineTcpStream
+{
+	stream: TcpStream,
+	deadline: Instant,
+}
+
+impl DeadlineTcpStream
+{
+	fn timeout_get(&self) -> std::io::Result<Option<Duration>>
+	{
+		let remaining = self.deadline.saturating_duration_since(Instant::now());
+		if (remaining.is_zero())
+		{
+			return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "IMAP operation deadline reached"));
+		}
+		return Ok(Some(remaining.min(OutboundLimits::IMAP_IO_TIMEOUT)));
+	}
+}
+
+impl Read for DeadlineTcpStream
+{
+	fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize>
+	{
+		self.stream.set_read_timeout(self.timeout_get()?)?;
+		return self.stream.read(buffer);
+	}
+}
+
+impl Write for DeadlineTcpStream
+{
+	fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize>
+	{
+		self.stream.set_write_timeout(self.timeout_get()?)?;
+		return self.stream.write(buffer);
+	}
+
+	fn flush(&mut self) -> std::io::Result<()>
+	{
+		return self.stream.flush();
+	}
+}
+
 pub(super) struct ValidatedImapDestination
 {
 	addresses: Vec<SocketAddr>,
@@ -162,13 +209,13 @@ pub(super) struct ValidatedImapDestination
 
 impl ValidatedImapDestination
 {
-	pub(super) fn connection_get(&self) -> Result<Connection, imap::Error>
+	pub(super) fn connection_get(&self, deadline: Instant) -> Result<ImapConnection, imap::Error>
 	{
-		let deadline = Instant::now() + OutboundLimits::IMAP_CONNECT_TIMEOUT;
+		let connectDeadline = deadline.min(Instant::now() + OutboundLimits::IMAP_CONNECT_TIMEOUT);
 		let mut lastError = None;
 		for address in &self.addresses
 		{
-			let remaining = deadline.saturating_duration_since(Instant::now());
+			let remaining = connectDeadline.saturating_duration_since(Instant::now());
 			if (remaining.is_zero())
 			{
 				break;
@@ -177,11 +224,15 @@ impl ValidatedImapDestination
 			{
 				Ok(stream) =>
 				{
-					stream.set_read_timeout(Some(OutboundLimits::IMAP_IO_TIMEOUT))?;
-					stream.set_write_timeout(Some(OutboundLimits::IMAP_IO_TIMEOUT))?;
 					let connector = TlsConnector::builder().build()?;
-					let stream = connector.connect(&self.host, stream)?;
-					return Ok(Box::new(stream));
+					return connector.connect(&self.host, DeadlineTcpStream { stream, deadline })
+						.map_err(|error| match error
+						{
+							HandshakeError::Failure(error) => imap::Error::Tls(error),
+							HandshakeError::WouldBlock(_) => std::io::Error::new(
+								std::io::ErrorKind::TimedOut, "IMAP TLS handshake timed out",
+							).into(),
+						});
 				},
 				Err(error) => lastError = Some(error),
 			}
@@ -409,6 +460,34 @@ mod tests
 			assert!(!OutboundPolicy::address_isPublic(address.parse().unwrap()), "{}", address);
 		}
 		assert!(OutboundPolicy::address_isPublic("2606:4700:4700::1111".parse().unwrap()));
+	}
+
+	#[test]
+	fn imapSocket_stopsADrippingServerAtTheDeadline()
+	{
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let address = listener.local_addr().unwrap();
+		let server = std::thread::spawn(move || {
+			let (mut stream,_) = listener.accept().unwrap();
+			for _ in 0..500
+			{
+				if (stream.write_all(b"a").is_err())
+				{
+					break;
+				}
+				std::thread::sleep(Duration::from_millis(10));
+			}
+		});
+		let start = Instant::now();
+		let mut socket = DeadlineTcpStream {
+			stream: TcpStream::connect(address).unwrap(),
+			deadline: start + Duration::from_millis(200),
+		};
+		assert!(socket.read_to_end(&mut Vec::new()).is_err());
+		assert!(start.elapsed() < Duration::from_secs(2));
+		assert_eq!(socket.write(b"a").unwrap_err().kind(),std::io::ErrorKind::TimedOut);
+		drop(socket);
+		server.join().unwrap();
 	}
 
 	#[test]

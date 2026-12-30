@@ -58,7 +58,7 @@ pub struct ApiModulesID
 pub enum ModuleErrors
 {
 	ConfigError(Hconfig::Errors),
-	SavedIsNewer,
+	InvalidBatch,
 	InvalidId,
 	QuotaReached,
 	Empty
@@ -103,6 +103,8 @@ impl ModuleContent
 	/// Same total as the password rotation, which has to send every module back at once.
 	#[cfg(feature = "ssr")]
 	const ACCOUNT_CONTENT_MAXIMUM_BYTES: usize = 64 * 1024 * 1024;
+	#[cfg(feature = "ssr")]
+	const TYPE_MAXIMUM_BYTES: usize = 64;
 
 	pub fn new(name: ModuleID,typeModule: String) -> Self
 	{
@@ -121,44 +123,100 @@ impl ModuleContent
 		}
 	}
 
-	/// Must be called before the first write: a rejected batch must not be partially saved.
-	/// An account already above a limit can still update its modules as long as it does not grow.
 	#[cfg(feature = "ssr")]
-	pub(crate) fn batch_validate(config: &Hconfig::HConfig::HConfig, contents: &[Self]) -> Result<(), ModuleErrors>
+	fn modules_get(config: &Hconfig::HConfig::HConfig) -> Option<&std::collections::HashMap<String,Hconfig::tinyjson::JsonValue>>
 	{
-		use std::collections::HashMap;
 		use Hconfig::tinyjson::JsonValue;
 
-		if (contents.iter().any(|content| !content.id.isValid()))
-		{
-			return Err(ModuleErrors::InvalidId);
-		}
+		let JsonValue::Object(root) = config.root_get() else {return None};
+		let Some(JsonValue::Object(modules)) = root.get("modules") else {return None};
+		return Some(modules);
+	}
 
-		let mut sizes = HashMap::new();
-		if let Some(JsonValue::Object(ref modules)) = config.value_get("modules")
-		{
-			for (id,module) in modules
-			{
-				let size = match module
+	/// Saves the modules in one write, or none of them when the batch is refused. Without
+	/// `overwrite`, the modules at least as recent on the server are kept and returned.
+	#[cfg(feature = "ssr")]
+	pub(crate) fn batch_update(config: &mut Hconfig::HConfig::HConfig, contents: Vec<Self>, overwrite: bool) -> Result<Vec<Self>, ModuleErrors>
+	{
+		use Htrace::HTrace;
+
+		Self::batch_validate(config,&contents)?;
+		let (accepted,outdated): (Vec<_>,Vec<_>) = contents.into_iter()
+			.partition(|content| overwrite || content.timestamp > content.storedTimestamp_get(config));
+		Self::quota_require(config,&accepted)?;
+
+		let outdated = outdated.into_iter()
+			.map(|mut content| {
+				match content.retrieve(config)
 				{
-					JsonValue::Object(module) => match module.get("content")
-					{
-						Some(JsonValue::String(content)) => content.len(),
-						_ => 0,
-					},
-					_ => 0,
-				};
-				sizes.insert(id.clone(),size);
-			}
+					Ok(()) => {},
+					// Only a new module without any valid timestamp.
+					Err(ModuleErrors::Empty) => content.timestamp = 0,
+					Err(error) => return Err(error),
+				}
+				return Ok(content);
+			})
+			.collect::<Result<Vec<_>,_>>()?;
+		if (accepted.is_empty())
+		{
+			return Ok(outdated);
 		}
-		let countBefore = sizes.len();
-		let bytesBefore = sizes.values().sum::<usize>();
+		for content in accepted
+		{
+			HTrace!("self.timestamp update for {:?} : {}",content.id,content.timestamp);
+			config.value_set(&content.getModulePath(),content.storedValue_get());
+		}
+		config.file_save().map_err(ModuleErrors::ConfigError)?;
+		return Ok(outdated);
+	}
+
+	#[cfg(feature = "ssr")]
+	fn batch_validate(config: &Hconfig::HConfig::HConfig, contents: &[Self]) -> Result<(), ModuleErrors>
+	{
+		use std::collections::HashSet;
+
+		// An account already above the limit still sends all its modules at once. Beyond that, a
+		// batch without duplicates always adds a module.
+		let storedCount = Self::modules_get(config).map_or(0,|modules| modules.len());
+		if (contents.len() > Self::ACCOUNT_MODULE_MAXIMUM.max(storedCount))
+		{
+			return Err(ModuleErrors::QuotaReached);
+		}
+		let mut ids = HashSet::with_capacity(contents.len());
 		for content in contents
 		{
-			sizes.insert(content.id.id.clone(),content.content.len());
+			if (!content.id.isValid())
+			{
+				return Err(ModuleErrors::InvalidId);
+			}
+			if (content.typeModule.len() > Self::TYPE_MAXIMUM_BYTES || !ids.insert(&content.id))
+			{
+				return Err(ModuleErrors::InvalidBatch);
+			}
 		}
-		let bytes = sizes.values().sum::<usize>();
-		if ((sizes.len() > Self::ACCOUNT_MODULE_MAXIMUM && sizes.len() > countBefore)
+		return Ok(());
+	}
+
+	/// `contents` must be exactly what will be written, without any duplicate.
+	/// An account already above a limit can still update its modules as long as it does not grow.
+	#[cfg(feature = "ssr")]
+	fn quota_require(config: &Hconfig::HConfig::HConfig, contents: &[Self]) -> Result<(), ModuleErrors>
+	{
+		let modules = Self::modules_get(config);
+		let countBefore = modules.map_or(0,|modules| modules.len());
+		let bytesBefore = modules.map_or(0,|modules| modules.values().map(Self::storedBytes_get).sum::<usize>());
+		let mut count = countBefore;
+		let mut bytes = bytesBefore;
+		for content in contents
+		{
+			match modules.and_then(|modules| modules.get(&content.id.id))
+			{
+				Some(stored) => bytes -= Self::storedBytes_get(stored),
+				None => count += 1,
+			}
+			bytes += content.content.len() + content.typeModule.len();
+		}
+		if ((count > Self::ACCOUNT_MODULE_MAXIMUM && count > countBefore)
 			|| (bytes > Self::ACCOUNT_CONTENT_MAXIMUM_BYTES && bytes > bytesBefore))
 		{
 			return Err(ModuleErrors::QuotaReached);
@@ -167,44 +225,48 @@ impl ModuleContent
 	}
 
 	#[cfg(feature = "ssr")]
-	pub fn update(&self, config: &mut Hconfig::HConfig::HConfig,overwrite: bool) -> Result<(), ModuleErrors>
+	fn storedBytes_get(module: &Hconfig::tinyjson::JsonValue) -> usize
+	{
+		use Hconfig::tinyjson::JsonValue;
+
+		let JsonValue::Object(module) = module else {return 0};
+		return ["content","type"].iter()
+			.map(|field| match module.get(*field)
+			{
+				Some(JsonValue::String(value)) => value.len(),
+				_ => 0,
+			})
+			.sum();
+	}
+
+	#[cfg(feature = "ssr")]
+	fn storedTimestamp_get(&self, config: &Hconfig::HConfig::HConfig) -> i64
+	{
+		use Hconfig::tinyjson::JsonValue;
+
+		return match Self::modules_get(config).and_then(|modules| modules.get(&self.id.id))
+		{
+			Some(JsonValue::Object(module)) => Self::timestamp_getFromValue(module.get("timestamp")),
+			_ => 0,
+		};
+	}
+
+	#[cfg(feature = "ssr")]
+	fn storedValue_get(self) -> Hconfig::tinyjson::JsonValue
 	{
 		use std::collections::HashMap;
 		use Hconfig::tinyjson::JsonValue;
-		use Htrace::HTrace;
-
-		if (!self.id.isValid())
-		{
-			return Err(ModuleErrors::InvalidId);
-		}
-		let mut moduleRoot = config.value_get_mut(&self.getModulePath());
-		let lasttimestamp = match moduleRoot.as_mut()
-		{
-			Some(JsonValue::Object(content)) => Self::timestamp_getFromValue(content.get("timestamp")),
-			_ => 0,
-		};
-		drop(moduleRoot);
-
-		if(!overwrite && lasttimestamp >= self.timestamp)
-		{
-			return Err(ModuleErrors::SavedIsNewer);
-		}
 
 		let mut content = HashMap::new();
-		HTrace!("self.timestamp update for {:?} : {}",self.id,self.timestamp);
 		content.insert("timestamp".to_string(), JsonValue::String(self.timestamp.to_string()));
-		content.insert("content".to_string(), JsonValue::String(self.content.clone()));
-		content.insert("type".to_string(), JsonValue::String(self.typeModule.clone()));
+		content.insert("content".to_string(), JsonValue::String(self.content));
+		content.insert("type".to_string(), JsonValue::String(self.typeModule));
 		content.insert("posX".to_string(), JsonValue::Number(self.pos[0] as f64));
 		content.insert("posY".to_string(), JsonValue::Number(self.pos[1] as f64));
 		content.insert("sizeX".to_string(), JsonValue::Number(self.size[0] as f64));
 		content.insert("sizeY".to_string(), JsonValue::Number(self.size[1] as f64));
 		content.insert("depth".to_string(), JsonValue::Number(self.depth as f64));
-
-		config.value_set(&self.getModulePath(),JsonValue::Object(content));
-		config.file_save().map_err(|err| ModuleErrors::ConfigError(err))?;
-
-		return Ok(());
+		return JsonValue::Object(content);
 	}
 
 	#[cfg(feature = "ssr")]
@@ -266,9 +328,7 @@ impl ModuleContent
 	#[cfg(feature = "ssr")]
 	pub fn retrieveMissingModule(config: &Hconfig::HConfig::HConfig, modules: Vec<ModuleID>) -> Vec<ModuleID>
 	{
-		use Hconfig::tinyjson::JsonValue;
-
-		let Some(JsonValue::Object(ref arrayOfcontent)) = config.value_get("modules") else {return vec![]};
+		let Some(arrayOfcontent) = Self::modules_get(config) else {return vec![]};
 
 		let mut returning = vec![];
 		arrayOfcontent.keys().cloned().for_each( |name|
@@ -284,9 +344,7 @@ impl ModuleContent
 	#[cfg(feature = "ssr")]
 	pub(crate) fn retrieveAll(config: &Hconfig::HConfig::HConfig) -> Result<Vec<Self>, ModuleErrors>
 	{
-		use Hconfig::tinyjson::JsonValue;
-
-		let Some(JsonValue::Object(modules)) = config.value_get("modules") else {return Ok(Vec::new())};
+		let Some(modules) = Self::modules_get(config) else {return Ok(Vec::new())};
 		let mut moduleIds = modules.keys().cloned().collect::<Vec<_>>();
 		moduleIds.sort();
 		let mut contents = Vec::with_capacity(moduleIds.len());
@@ -361,38 +419,191 @@ mod tests
 		}
 	}
 
-	#[test]
-	fn accountQuota_rejectsGrowthButKeepsExistingModulesEditable()
+	struct AccountFixture
 	{
-		let directory = std::env::temp_dir().join(format!("webhome-quota-{}",uuid::Uuid::new_v4()));
-		std::fs::create_dir_all(&directory).unwrap();
-		let mut config = Hconfig::HConfig::HConfig::new::<Hconfig::IO::json::WrapperJson>(
-			"quota".to_string(),directory.to_string_lossy().to_string(),
-		).unwrap();
-		let content_get = |id: usize,size: usize| ModuleContent {
+		directory: std::path::PathBuf,
+	}
+
+	impl AccountFixture
+	{
+		fn new() -> Self
+		{
+			Htrace::htracer::HTracer::globalContext_set(Htrace::components::context::Context::default());
+			let directory = std::env::temp_dir().join(format!("webhome-quota-{}",uuid::Uuid::new_v4()));
+			std::fs::create_dir_all(&directory).unwrap();
+			return Self {directory};
+		}
+
+		/// Reads the file again, as each request does.
+		fn config_get(&self) -> Hconfig::HConfig::HConfig
+		{
+			return Hconfig::HConfig::HConfig::new::<Hconfig::IO::json::WrapperJson>(
+				"account".to_string(),self.directory.to_string_lossy().to_string(),
+			).unwrap();
+		}
+
+		fn file_get(&self) -> String
+		{
+			return std::fs::read_to_string(self.directory.join("account.json")).unwrap_or_default();
+		}
+
+		fn update(&self, contents: Vec<ModuleContent>, overwrite: bool) -> Result<Vec<ModuleContent>,ModuleErrors>
+		{
+			return ModuleContent::batch_update(&mut self.config_get(),contents,overwrite);
+		}
+	}
+
+	impl Drop for AccountFixture
+	{
+		fn drop(&mut self)
+		{
+			let _ = std::fs::remove_dir_all(&self.directory);
+		}
+	}
+
+	fn content_get(id: usize, timestamp: i64, size: usize) -> ModuleContent
+	{
+		return ModuleContent {
 			id: ModuleID {id: id.to_string()},
+			timestamp,
 			content: "a".repeat(size),
 			..Default::default()
 		};
-		let full = (0..ModuleContent::ACCOUNT_MODULE_MAXIMUM).map(|id| content_get(id,1)).collect::<Vec<_>>();
-		assert!(ModuleContent::batch_validate(&config,&full).is_ok());
-		let modules = full.iter()
-			.map(|content| (content.id.id.clone(),JsonValue::Object(
-				[("content".to_string(),JsonValue::String(content.content.clone()))].into(),
-			)))
-			.collect();
-		config.value_set("modules",JsonValue::Object(modules));
+	}
 
-		assert!(ModuleContent::batch_validate(&config,&[content_get(3,50)]).is_ok());
+	#[test]
+	fn accountQuota_rejectsGrowthButKeepsExistingModulesEditable()
+	{
+		let account = AccountFixture::new();
+		let maximum = ModuleContent::ACCOUNT_MODULE_MAXIMUM;
+		assert!(account.update((0..maximum).map(|id| content_get(id,1,1)).collect(),false).unwrap().is_empty());
+		let before = account.file_get();
+
+		for refused in [
+			vec![content_get(3,2,2),content_get(maximum,2,1)],
+			vec![content_get(4,2,2),content_get(3,2,ModuleContent::ACCOUNT_CONTENT_MAXIMUM_BYTES)],
+		]
+		{
+			assert!(matches!(account.update(refused,false),Err(ModuleErrors::QuotaReached)));
+			assert_eq!(account.file_get(),before);
+		}
+		assert!(account.update(vec![content_get(3,2,50)],false).unwrap().is_empty());
+	}
+
+	#[test]
+	fn accountQuota_keepsAccountsAboveTheLimitsEditableWithoutGrowth()
+	{
+		let account = AccountFixture::new();
+		let mut config = account.config_get();
+		let oversized = ModuleContent::ACCOUNT_CONTENT_MAXIMUM_BYTES + 10;
+		for id in 0..=ModuleContent::ACCOUNT_MODULE_MAXIMUM
+		{
+			let content = content_get(id,1,if (id == 0) {oversized} else {0});
+			config.value_set(&content.getModulePath(),content.storedValue_get());
+		}
+
+		assert!(ModuleContent::quota_require(&config,&[content_get(0,2,oversized)]).is_ok());
+		assert!(ModuleContent::quota_require(&config,&[content_get(0,2,oversized - 5),content_get(1,2,5)]).is_ok());
+		let typed = ModuleContent {typeModule: "T".to_string(),..content_get(0,2,oversized)};
+		for refused in [content_get(0,2,oversized + 1),content_get(1,2,1),content_get(1_000,2,0),typed]
+		{
+			assert!(matches!(ModuleContent::quota_require(&config,&[refused]),Err(ModuleErrors::QuotaReached)));
+		}
+	}
+
+	#[test]
+	fn accountQuota_ignoresTheSpaceOfRejectedEntries()
+	{
+		let account = AccountFixture::new();
+		let half = ModuleContent::ACCOUNT_CONTENT_MAXIMUM_BYTES / 2;
+		account.update(vec![content_get(0,10,half),content_get(1,10,half)],false).unwrap();
+
+		// The first entry is too old to replace the stored one: it does not free anything.
 		assert!(matches!(
-			ModuleContent::batch_validate(&config,&[content_get(ModuleContent::ACCOUNT_MODULE_MAXIMUM,1)]),
+			account.update(vec![content_get(0,5,0),content_get(2,10,half)],false),
 			Err(ModuleErrors::QuotaReached),
 		));
-		assert!(matches!(
-			ModuleContent::batch_validate(&config,&[content_get(3,ModuleContent::ACCOUNT_CONTENT_MAXIMUM_BYTES)]),
-			Err(ModuleErrors::QuotaReached),
-		));
-		std::fs::remove_dir_all(directory).unwrap();
+		assert!(account.config_get().value_get("modules/2").is_none());
+		// Nor does a rejected entry count against the limit.
+		let outdated = account.update(vec![content_get(0,5,half * 2),content_get(1,11,1)],false).unwrap();
+		assert_eq!(outdated.len(),1);
+		assert_eq!((outdated[0].timestamp,outdated[0].content.len()),(10,half));
+	}
+
+	#[test]
+	fn batchUpdate_refusesInvalidBatchesBeforeAnyWrite()
+	{
+		let account = AccountFixture::new();
+		account.update(vec![content_get(0,1,1)],false).unwrap();
+		let before = account.file_get();
+		let typed_get = |size: usize| ModuleContent {typeModule: "t".repeat(size),..content_get(2,2,1)};
+		for refused in [
+			vec![content_get(0,2,2),content_get(1,2,1),content_get(0,3,3)],
+			vec![content_get(0,2,2),typed_get(ModuleContent::TYPE_MAXIMUM_BYTES + 1)],
+		]
+		{
+			for overwrite in [false,true]
+			{
+				assert!(matches!(account.update(refused.clone(),overwrite),Err(ModuleErrors::InvalidBatch)));
+				assert_eq!(account.file_get(),before);
+			}
+		}
+		let tooMany = (0..=ModuleContent::ACCOUNT_MODULE_MAXIMUM).map(|id| content_get(id,2,1)).collect();
+		assert!(matches!(account.update(tooMany,false),Err(ModuleErrors::QuotaReached)));
+		assert_eq!(account.file_get(),before);
+		assert!(account.update(vec![typed_get(ModuleContent::TYPE_MAXIMUM_BYTES)],false).is_ok());
+	}
+
+	#[test]
+	fn batchUpdate_savesEveryModuleOfAnAccountAboveTheLimit()
+	{
+		let account = AccountFixture::new();
+		let count = ModuleContent::ACCOUNT_MODULE_MAXIMUM + 44;
+		let mut config = account.config_get();
+		for id in 0..count
+		{
+			let content = content_get(id,1,1);
+			config.value_set(&content.getModulePath(),content.storedValue_get());
+		}
+		config.file_save().unwrap();
+		let batch_get = |ids: std::ops::Range<usize>| ids.map(|id| content_get(id,2,3)).collect::<Vec<_>>();
+
+		let before = account.file_get();
+		let mut duplicated = batch_get(0..count - 1);
+		duplicated.push(content_get(0,3,3));
+		assert!(matches!(account.update(duplicated,false),Err(ModuleErrors::InvalidBatch)));
+		// One more module, either with all the others, instead of one of them, or alone.
+		for ids in [0..count + 1,1..count + 1,count..count + 1]
+		{
+			assert!(matches!(account.update(batch_get(ids),false),Err(ModuleErrors::QuotaReached)));
+		}
+		assert_eq!(account.file_get(),before);
+
+		assert!(account.update(batch_get(0..count),false).unwrap().is_empty());
+		let stored = ModuleContent::retrieveAll(&account.config_get()).unwrap();
+		assert_eq!(stored.len(),count);
+		assert!(stored.iter().all(|content| content.timestamp == 2 && content.content.len() == 3));
+	}
+
+	#[test]
+	fn batchUpdate_keepsNewerModulesUnlessOverwriting()
+	{
+		let account = AccountFixture::new();
+		account.update(vec![content_get(0,10,3)],false).unwrap();
+		let before = account.file_get();
+
+		let outdated = account.update(vec![content_get(0,10,5)],false).unwrap();
+		assert_eq!((outdated[0].timestamp,outdated[0].content.len()),(10,3));
+		assert_eq!(account.file_get(),before);
+		// A new module without a valid timestamp is not created, even empty.
+		assert_eq!(account.update(vec![content_get(1,0,5),content_get(2,1,5)],false).unwrap()[0].timestamp,0);
+		assert!(account.config_get().value_get("modules/1").is_none());
+		assert!(account.config_get().value_get("modules/2").is_some());
+
+		assert!(account.update(vec![content_get(0,1,5)],true).unwrap().is_empty());
+		let mut stored = ModuleContent::newFromName(&ModuleID {id: "0".to_string()});
+		stored.retrieve(&account.config_get()).unwrap();
+		assert_eq!((stored.timestamp,stored.content.len()),(1,5));
 	}
 
 	#[test]

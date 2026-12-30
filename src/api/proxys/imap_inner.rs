@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use ammonia::{Builder, UrlRelative};
 use base64ct::{Base64, Encoding};
 use imap::types::{Fetch, Fetches, Uid};
-use imap::{Connection, Error, Session};
+use imap::{Error, Session};
 use imap_proto::types::{BodyContentCommon,BodyStructure,ContentEncoding,SectionPath};
-use mailparse::{parse_mail, DispositionType, MailHeaderMap, ParsedMail};
+use mailparse::{parse_content_type, parse_header, parse_mail, DispositionType, MailHeaderMap, ParsedMail};
 
 use crate::api::proxys::imap_components::{
 	imap_connector,
@@ -26,7 +26,7 @@ use crate::api::proxys::imap_components::{
 	IMAP_AI_CONTENT_MAXIMUM_BYTES,
 };
 use crate::api::proxys::imap_error::ImapError;
-use crate::api::proxys::outbound_policy::ValidatedImapDestination;
+use crate::api::proxys::outbound_policy::{ImapConnection, ValidatedImapDestination};
 
 struct ImapLimits;
 
@@ -47,23 +47,232 @@ impl ImapLimits
 	const MAIL_AI_PART_MAXIMUM_BYTES: usize = 128 * 1024;
 	const MAIL_AI_STRUCTURE_PART_MAXIMUM: usize = 128;
 	const MAIL_AI_STRUCTURE_DEPTH_MAXIMUM: usize = 16;
+	/// RFC 2046 stops at 70 characters.
+	const MAIL_BOUNDARY_MAXIMUM_BYTES: usize = 128;
 	const MAIL_CONTENT_TYPE_MAXIMUM: usize = 256;
+	/// Lines starting with `--`: signatures, patches, SQL comments and PGP blocks also have some.
+	const MAIL_DELIMITER_MAXIMUM: usize = 32 * 1024;
 	const MAIL_HEADER_MAXIMUM: usize = 100;
+	const MAIL_HEADER_VALUE_MAXIMUM_BYTES: usize = 64 * 1024;
+	/// The `Content-*` headers: unlike the others, each part of a mail has its own.
+	const MAIL_MIME_HEADER_VALUE_MAXIMUM_BYTES: usize = 8 * 1024;
 	const MAIL_RENDERED_CONTENT_MAXIMUM_BYTES: usize = 24 * 1024 * 1024;
 	const MAIL_RENDERED_INLINE_MAXIMUM_BYTES: usize = 8 * 1024 * 1024;
 	/// Everything received by one operation. The largest legitimate ones are a 16 MiB mail,
 	/// and 64 mailbox searches followed by 100 headers of 64 KiB.
 	const OPERATION_RESPONSE_MAXIMUM_BYTES: usize = 32 * 1024 * 1024;
 	const OPERATION_TIMEOUT: Duration = Duration::from_secs(90);
+	/// Twice the levels needed by `MAIL_AI_STRUCTURE_DEPTH_MAXIMUM`, whose parts add a few of their
+	/// own (response, parameters, addresses). An unoptimized build already overflows a 2 MiB
+	/// stack around 70 nested messages.
+	const RESPONSE_DEPTH_MAXIMUM: usize = 48;
 	const SYNC_KNOWN_UID_MAXIMUM: usize = Self::MAIL_HEADER_MAXIMUM;
 }
 
-/// The IMAP client buffers each whole response before handing it over, whatever its size:
-/// the only place to bound its memory is the connection itself.
+/// Progress in `{size}\r\n`, which announces a literal.
+#[derive(Clone,Copy)]
+enum ImapLiteralMarker
+{
+	Absent,
+	Opened,
+	Size(u64),
+	Closed(u64),
+	Announced(u64),
+}
+
+impl ImapLiteralMarker
+{
+	fn next_get(self, byte: u8) -> Self
+	{
+		return match (self,byte)
+		{
+			(_,b'{') => Self::Opened,
+			(Self::Opened,b'0'..=b'9') => Self::Size(u64::from(byte - b'0')),
+			(Self::Size(size),b'0'..=b'9') => Self::Size(size.saturating_mul(10).saturating_add(u64::from(byte - b'0'))),
+			(Self::Size(size),b'}') => Self::Closed(size),
+			(Self::Closed(size),b'\r') => Self::Announced(size),
+			_ => Self::Absent,
+		};
+	}
+}
+
+#[derive(Clone,Copy)]
+enum ImapResponseState
+{
+	/// The client reads the first line without parsing it.
+	Greeting,
+	Start,
+	/// First word of an untagged response.
+	Word,
+	/// Tagged, continuation and status responses: they end with free text.
+	Text,
+	/// The other untagged responses: only made of atoms, lists, quoted strings and literals.
+	Data,
+	Quoted,
+	QuotedEscape,
+	Literal(u64),
+}
+
+/// `imap-proto` recurses into nested parentheses without any limit, up to a stack overflow that
+/// stops the whole server. The nesting is counted here, before the client sees the bytes.
+///
+/// Quoted strings and literals may hold any parenthesis, so they are skipped, but only where the
+/// parser reads them too: otherwise the server could hide a nesting in something that only looks
+/// like a literal. What the parser could read differently is refused.
+struct ImapResponseScanner
+{
+	state: ImapResponseState,
+	head: Vec<u8>,
+	marker: ImapLiteralMarker,
+	depth: usize,
+}
+
+impl ImapResponseScanner
+{
+	const STATUS_WORDS: [&'static [u8]; 5] = [b"OK",b"NO",b"BAD",b"BYE",b"PREAUTH"];
+	const STATUS_WORD_MAXIMUM_BYTES: usize = 7;
+	const UNTAGGED_PREFIX: &'static [u8] = b"* ";
+
+	fn new() -> Self
+	{
+		return Self {
+			state: ImapResponseState::Greeting,
+			head: Vec::new(),
+			marker: ImapLiteralMarker::Absent,
+			depth: 0,
+		};
+	}
+
+	fn bytes_accept(&mut self, mut bytes: &[u8]) -> bool
+	{
+		while let Some((byte,following)) = bytes.split_first()
+		{
+			if let ImapResponseState::Literal(remaining) = self.state
+			{
+				let skipped = usize::try_from(remaining).unwrap_or(usize::MAX).min(bytes.len());
+				self.literal_enter(remaining - skipped as u64);
+				bytes = &bytes[skipped..];
+				continue;
+			}
+			let accepted = if (*byte == b'\n') {self.lineEnd_accept()} else {self.byte_accept(*byte)};
+			if (!accepted)
+			{
+				return false;
+			}
+			bytes = following;
+		}
+		return true;
+	}
+
+	fn byte_accept(&mut self, byte: u8) -> bool
+	{
+		match self.state
+		{
+			ImapResponseState::Greeting => return true,
+			ImapResponseState::Start =>
+			{
+				self.head.push(byte);
+				if (self.head.len() == Self::UNTAGGED_PREFIX.len())
+				{
+					self.state = if (self.head == Self::UNTAGGED_PREFIX) {ImapResponseState::Word} else {ImapResponseState::Text};
+					self.head.clear();
+				}
+				return true;
+			},
+			ImapResponseState::Word =>
+			{
+				if (byte.is_ascii_alphanumeric())
+				{
+					if (self.head.len() <= Self::STATUS_WORD_MAXIMUM_BYTES)
+					{
+						self.head.push(byte);
+					}
+					return true;
+				}
+				let isStatus = Self::STATUS_WORDS.iter().any(|word| self.head.eq_ignore_ascii_case(word));
+				self.state = if (isStatus) {ImapResponseState::Text} else {ImapResponseState::Data};
+			},
+			ImapResponseState::Quoted =>
+			{
+				match byte
+				{
+					b'"' => self.state = ImapResponseState::Data,
+					b'\\' => self.state = ImapResponseState::QuotedEscape,
+					_ => {},
+				}
+				return true;
+			},
+			ImapResponseState::QuotedEscape =>
+			{
+				self.state = ImapResponseState::Quoted;
+				return true;
+			},
+			ImapResponseState::Text | ImapResponseState::Data | ImapResponseState::Literal(_) => {},
+		}
+
+		self.marker = self.marker.next_get(byte);
+		match byte
+		{
+			b'"' if matches!(self.state,ImapResponseState::Data) => self.state = ImapResponseState::Quoted,
+			b'(' => self.depth += 1,
+			b')' => self.depth = self.depth.saturating_sub(1),
+			_ => {},
+		}
+		return self.depth <= ImapLimits::RESPONSE_DEPTH_MAXIMUM;
+	}
+
+	fn lineEnd_accept(&mut self) -> bool
+	{
+		let marker = std::mem::replace(&mut self.marker,ImapLiteralMarker::Absent);
+		match (self.state,marker)
+		{
+			// No quoted string spans several lines.
+			(ImapResponseState::Quoted | ImapResponseState::QuotedEscape,_) => return false,
+			(ImapResponseState::Data,ImapLiteralMarker::Announced(size)) =>
+			{
+				self.literal_enter(size);
+				// The parser reads the size as an u32.
+				return u32::try_from(size).is_ok();
+			},
+			// Either plain text or a literal inside a response code: impossible to tell.
+			(ImapResponseState::Text,ImapLiteralMarker::Announced(_)) => return false,
+			_ => {},
+		}
+		self.state = ImapResponseState::Start;
+		self.head.clear();
+		self.depth = 0;
+		return true;
+	}
+
+	fn literal_enter(&mut self, remaining: u64)
+	{
+		self.state = if (remaining == 0) {ImapResponseState::Data} else {ImapResponseState::Literal(remaining)};
+	}
+}
+
+/// The IMAP client buffers each whole response before handing it over, whatever its size, and
+/// parses every line it receives: the connection itself is the only place to bound them.
 struct BoundedImapStream<T>
 {
 	stream: T,
 	remainingBytes: usize,
+	deadline: Instant,
+	scanner: ImapResponseScanner,
+	refused: bool,
+}
+
+impl<T> BoundedImapStream<T>
+{
+	fn new(stream: T, deadline: Instant) -> Self
+	{
+		return Self {
+			stream,
+			remainingBytes: ImapLimits::OPERATION_RESPONSE_MAXIMUM_BYTES,
+			deadline,
+			scanner: ImapResponseScanner::new(),
+			refused: false,
+		};
+	}
 }
 
 impl<T: Read> Read for BoundedImapStream<T>
@@ -74,13 +283,26 @@ impl<T: Read> Read for BoundedImapStream<T>
 		{
 			return Ok(0);
 		}
+		if (self.refused)
+		{
+			return Err(std::io::Error::other("IMAP response refused"));
+		}
 		if (self.remainingBytes == 0)
 		{
 			return Err(std::io::Error::other("IMAP response limit reached"));
 		}
+		if (Instant::now() >= self.deadline)
+		{
+			return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"IMAP operation deadline reached"));
+		}
 		let length = buffer.len().min(self.remainingBytes);
 		let read = self.stream.read(&mut buffer[..length])?;
 		self.remainingBytes -= read;
+		if (!self.scanner.bytes_accept(&buffer[..read]))
+		{
+			self.refused = true;
+			return Err(std::io::Error::other("IMAP response refused"));
+		}
 		return Ok(read);
 	}
 }
@@ -239,7 +461,7 @@ impl ImapProxy
 	{
 		let (mut session, isGmail) = self.connection_get("list")?;
 		let result = self.mailboxes_get(&mut session,isGmail,"list");
-		let _ = session.logout();
+		Self::session_close(session,result.is_ok());
 		return result;
 	}
 
@@ -297,7 +519,7 @@ impl ImapProxy
 			}
 			return Ok::<Vec<ImapMailboxSync>,ImapError>(result);
 		});
-		let _ = session.logout();
+		Self::session_close(session,syncResult.is_ok());
 		return syncResult;
 	}
 
@@ -353,7 +575,7 @@ impl ImapProxy
 		let budget = ImapWorkBudget::new();
 		let (mut session, _) = self.connection_get("content")?;
 		let result = Self::mailContentFromSession_get(&mut session,&mail,&budget);
-		let _ = session.logout();
+		Self::session_close(session,result.is_ok());
 		return result;
 	}
 
@@ -364,7 +586,7 @@ impl ImapProxy
 		let budget = ImapWorkBudget::new();
 		let (mut session, _) = self.connection_get("ai_content")?;
 		let result = Self::mailAiContentFromSession_get(&mut session,&mail,&budget);
-		let _ = session.logout();
+		Self::session_close(session,result.is_ok());
 		return result;
 	}
 
@@ -442,7 +664,7 @@ impl ImapProxy
 		let budget = ImapWorkBudget::new();
 		let (mut session, _) = self.connection_get("seen")?;
 		let result = Self::mailSeenInSession_set(&mut session,&mail,&budget);
-		let _ = session.logout();
+		Self::session_close(session,result.is_ok());
 		return result;
 	}
 
@@ -520,15 +742,13 @@ impl ImapProxy
 		return Ok(());
 	}
 
-	fn connection_get(&self, operation: &'static str) -> Result<(Session<BoundedImapStream<Connection>>, bool), ImapError>
+	fn connection_get(&self, operation: &'static str) -> Result<(Session<BoundedImapStream<ImapConnection>>, bool), ImapError>
 	{
 		let isGmail = self.config.isGmail();
-		let connection = self.destination.connection_get()
+		let deadline = Instant::now() + ImapLimits::OPERATION_TIMEOUT;
+		let connection = self.destination.connection_get(deadline)
 			.map_err(|error| ImapError::fromImapAt(error,operation,"connection",None))?;
-		let mut client = imap::Client::new(BoundedImapStream {
-			stream: connection,
-			remainingBytes: ImapLimits::OPERATION_RESPONSE_MAXIMUM_BYTES,
-		});
+		let mut client = imap::Client::new(BoundedImapStream::new(connection,deadline));
 		client.read_greeting()
 			.map_err(|error| ImapError::fromImapAt(error,operation,"greeting",None))?;
 		let session = client
@@ -537,9 +757,19 @@ impl ImapProxy
 		return Ok((session, isGmail));
 	}
 
+	/// After a response it could not parse, the client would read the next line as a new response,
+	/// while `ImapResponseScanner` may still be inside a literal: such a session is only dropped.
+	fn session_close<T: Read + Write>(mut session: Session<T>, isSynchronized: bool)
+	{
+		if (isSynchronized)
+		{
+			let _ = session.logout();
+		}
+	}
+
 	fn mailboxes_get(
 		&self,
-		session: &mut Session<BoundedImapStream<Connection>>,
+		session: &mut Session<BoundedImapStream<ImapConnection>>,
 		isGmail: bool,
 		operation: &'static str,
 	) -> Result<Vec<BoxName>, ImapError>
@@ -863,11 +1093,7 @@ impl ImapMailParser
 		};
 		if let Some(header) = message.header()
 		{
-			if (header.len() > ImapLimits::HEADER_MAXIMUM_BYTES)
-			{
-				return Err(ImapError::RESOURCE_LIMIT);
-			}
-			if let Ok(parsed) = Self::mail_parse(header)
+			if let Ok(parsed) = Self::mail_parse(Self::completeHeaders_get(header))
 			{
 				mailData.subject = parsed.headers.get_first_value("Subject");
 				mailData.from = parsed.headers.get_first_value("From").unwrap_or_default();
@@ -906,20 +1132,87 @@ impl ImapMailParser
 
 	/// `parse_mail` recurses into nested multiparts without any limit, up to a stack overflow that
 	/// stops the whole server. Each level needs its own `Content-Type` header, always at the start
-	/// of a line, so their number bounds the depth.
+	/// of a line, so their number bounds the depth. In the same way each part starts after its own
+	/// line beginning with `--`, and the boundary length bounds the cost of searching these lines.
 	fn mail_parse(raw: &[u8]) -> Result<ParsedMail<'_>, ImapError>
 	{
 		const HEADER_NAME: &[u8] = b"content-type:";
 
-		let contentTypes = raw.split(|byte| *byte == b'\n')
-			.filter(|line| line.get(..HEADER_NAME.len()).is_some_and(|name| name.eq_ignore_ascii_case(HEADER_NAME)))
-			.take(ImapLimits::MAIL_CONTENT_TYPE_MAXIMUM + 1)
-			.count();
-		if (contentTypes > ImapLimits::MAIL_CONTENT_TYPE_MAXIMUM)
+		let mut contentTypes = 0usize;
+		let mut delimiters = 0usize;
+		let mut lineStart = 0usize;
+		for line in raw.split(|byte| *byte == b'\n')
+		{
+			if (line.starts_with(b"--"))
+			{
+				delimiters += 1;
+			}
+			else if (line.get(..HEADER_NAME.len()).is_some_and(|name| name.eq_ignore_ascii_case(HEADER_NAME)))
+			{
+				contentTypes += 1;
+				Self::contentType_validate(&raw[lineStart..])?;
+			}
+			if (contentTypes > ImapLimits::MAIL_CONTENT_TYPE_MAXIMUM || delimiters > ImapLimits::MAIL_DELIMITER_MAXIMUM)
+			{
+				return Err(ImapError::RESOURCE_LIMIT);
+			}
+			lineStart += line.len() + 1;
+		}
+		let mut parsed = parse_mail(raw).map_err(|_| ImapError::MAIL_NOT_FOUND)?;
+		Self::oversizedHeaders_remove(&mut parsed);
+		return Ok(parsed);
+	}
+
+	/// `mailparse` decodes a header only when it is asked for, in a time growing with the square of
+	/// its size: once removed here, an oversized one is simply absent for all its functions.
+	fn oversizedHeaders_remove(root: &mut ParsedMail<'_>)
+	{
+		const MIME_PREFIX: &[u8] = b"content-";
+
+		let mut pending = vec![root];
+		while let Some(part) = pending.pop()
+		{
+			part.headers.retain(|header| {
+				let isMime = header.get_key_raw().get(..MIME_PREFIX.len())
+					.is_some_and(|prefix| prefix.eq_ignore_ascii_case(MIME_PREFIX));
+				let maximumBytes = if (isMime) {ImapLimits::MAIL_MIME_HEADER_VALUE_MAXIMUM_BYTES}
+					else {ImapLimits::MAIL_HEADER_VALUE_MAXIMUM_BYTES};
+				return header.get_value_raw().len() <= maximumBytes;
+			});
+			pending.extend(part.subparts.iter_mut());
+		}
+	}
+
+	/// The headers are fetched up to a limit: the one cut by this limit is left out.
+	fn completeHeaders_get(raw: &[u8]) -> &[u8]
+	{
+		let Some(fetched) = raw.get(..=ImapLimits::HEADER_MAXIMUM_BYTES)
+		else
+		{
+			return raw;
+		};
+		let end = fetched.windows(2)
+			.rposition(|bytes| bytes[0] == b'\n' && !matches!(bytes[1],b' ' | b'\t'))
+			.map_or(0,|lineEnd| lineEnd + 1);
+		return &fetched[..end];
+	}
+
+	/// Reads the header with `mailparse` itself: folded lines, encoded words and split parameters
+	/// (`boundary*0=`) then give the boundary it will really search.
+	fn contentType_validate(raw: &[u8]) -> Result<(), ImapError>
+	{
+		let (header,_) = parse_header(raw).map_err(|_| ImapError::MAIL_NOT_FOUND)?;
+		if (header.get_value_raw().len() > ImapLimits::MAIL_MIME_HEADER_VALUE_MAXIMUM_BYTES)
 		{
 			return Err(ImapError::RESOURCE_LIMIT);
 		}
-		return parse_mail(raw).map_err(|_| ImapError::MAIL_NOT_FOUND);
+		let contentType = parse_content_type(&header.get_value());
+		if (contentType.mimetype.starts_with("multipart/")
+			&& contentType.params.get("boundary").is_some_and(|boundary| boundary.len() > ImapLimits::MAIL_BOUNDARY_MAXIMUM_BYTES))
+		{
+			return Err(ImapError::RESOURCE_LIMIT);
+		}
+		return Ok(());
 	}
 
 	fn bodyContent_apply(mailData: &mut ImapMail, root: &ParsedMail) -> Result<(), ImapError>
@@ -1632,11 +1925,366 @@ mod tests
 	#[test]
 	fn imapStream_stopsAnEndlessResponse()
 	{
-		let mut stream = BoundedImapStream {stream: std::io::repeat(b'a'),remainingBytes: 100_000};
+		let mut stream = boundedStream_get(std::io::repeat(b'a'));
+		stream.remainingBytes = 100_000;
 		let mut received = Vec::new();
 
 		assert!(stream.read_to_end(&mut received).is_err());
 		assert_eq!(received.len(),100_000);
+	}
+
+	struct ChunkedReader
+	{
+		content: Cursor<Vec<u8>>,
+		chunkBytes: usize,
+	}
+
+	impl Read for ChunkedReader
+	{
+		fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize>
+		{
+			let length = buffer.len().min(self.chunkBytes);
+			return self.content.read(&mut buffer[..length]);
+		}
+	}
+
+	const GREETING: &str = "* OK ready\r\n";
+
+	fn boundedStream_get<T>(stream: T) -> BoundedImapStream<T>
+	{
+		return BoundedImapStream::new(stream,Instant::now() + ImapLimits::OPERATION_TIMEOUT);
+	}
+
+	/// Same verdict expected whatever the way the bytes are split over the reads.
+	fn responses_areAccepted(responses: &str) -> bool
+	{
+		let verdicts = [1,7,8 * 1024].map(|chunkBytes| {
+			let content = Cursor::new(responses.as_bytes().to_vec());
+			let mut received = Vec::new();
+			let result = boundedStream_get(ChunkedReader {content,chunkBytes}).read_to_end(&mut received);
+			assert!(result.is_err() || received == responses.as_bytes());
+			return result.is_ok();
+		});
+		assert!(verdicts.iter().all(|verdict| *verdict == verdicts[0]));
+		return verdicts[0];
+	}
+
+	fn nestedStructure_get(depth: usize) -> String
+	{
+		return format!("* 1 FETCH (BODYSTRUCTURE {}","(".repeat(depth));
+	}
+
+	#[test]
+	fn imapStream_refusesNestedStructures()
+	{
+		// The list of the response itself is the first level.
+		let maximum = ImapLimits::RESPONSE_DEPTH_MAXIMUM - 1;
+		assert!(responses_areAccepted(&format!("{GREETING}{}",nestedStructure_get(maximum))));
+		assert!(!responses_areAccepted(&format!("{GREETING}{}",nestedStructure_get(maximum + 1))));
+		// One level for each line.
+		assert!(!responses_areAccepted(&format!("{GREETING}* 1 FETCH (BODYSTRUCTURE {}","({0}\r\n ".repeat(1_000))));
+	}
+
+	#[test]
+	fn imapStream_doesNotLetTheServerHideANesting()
+	{
+		let attack = nestedStructure_get(100_000);
+		for hiding in [
+			// The greeting is never parsed.
+			"* 1 FETCH (BODY[] {200000}\r\n",
+			"* OK it's \"\r\n",
+			"* OK ready\r\n* OK it's \"\r\n",
+			"* OK ready\r\n* OK text {200000}\r\n",
+			"* OK ready\r\n* ok text ( {200000}\r\n",
+			"* OK ready\r\na1 OK text {200000}\r\n",
+			"* OK ready\r\n+ {200000}\r\n",
+			// These literals are read by the parser, which then finds a new response inside the second one.
+			"* OK ready\r\n* OK [BADCHARSET ({29}\r\n* 1 FETCH (BODY[] {200000}\r\n)]\r\n",
+			"* OK ready\r\n* LIST () \"/\" {29}\r\n* 1 FETCH (BODY[] {200000}\r\n\r\n",
+			"* OK ready\r\n* 1 FETCH (BODY[] \"{200000}\"\r\n",
+			"* OK ready\r\n* 1 FETCH (BODY[] \"\\\"{200000}\r\n",
+			"* OK ready\r\n* 1 FETCH (BODY[] {200000}\n",
+			"* OK ready\r\n* 1 FETCH (BODY[] {4294967296}\r\n",
+			"* OK ready\r\n* 1 FETCH (BODY[] {2}\r\nab)\r\n",
+		]
+		{
+			assert!(!responses_areAccepted(&format!("{hiding}{attack}")),"{hiding}");
+		}
+	}
+
+	#[test]
+	fn imapStream_acceptsAnyParenthesisInContents()
+	{
+		let body = format!("{}\r\n* 1 FETCH ({}\r\nit's \" {{5}}\r\n","(".repeat(100_000),"(".repeat(100));
+		for responses in [
+			format!("* 1 FETCH (UID 7 RFC822.SIZE 9 BODY[]<0> {{{}}}\r\n{body})\r\n* 2 FETCH (UID 8)\r\n",body.len()),
+			format!("* 1 FETCH (ENVELOPE (\"{}\\\"{}\\\\\" NIL))\r\n","(".repeat(100),"(".repeat(100)),
+			format!("* LIST () \"/\" {{100}}\r\n{}\r\n","(".repeat(100)),
+			"* OK sorry :( it's \"\r\n".repeat(1_000),
+			"* LIST () \"/\" \"a(\"\r\n* 1 EXISTS\r\na1 OK done (\r\n\r\n".repeat(1_000),
+		]
+		{
+			assert!(responses_areAccepted(&format!("{GREETING}{responses}")),"{}",&responses[..40]);
+		}
+	}
+
+	/// Replays the reading loop of the client: each time it starts a new response, the scanner has to agree.
+	#[test]
+	fn imapStream_scannerFollowsTheParser()
+	{
+		const TOKENS: [&str; 34] = [
+			"* ","1 FETCH (","1 FETCH (BODYSTRUCTURE (","BODY[] ","UID 7","ENVELOPE (","FLAGS (","LIST () \"/\" ","ID (","STATUS a (",
+			"OK ","NO","ok [BADCHARSET (","OK [ALERT] ","a1 ","+ ","(","(","(",")",")","\"","\"a\"","\\","{0}\r\n","{3}\r\n","{12}\r\n",
+			"{9","}","\r\n",")\r\n","\n"," ","NIL",
+		];
+		let mut random = 0x9e37_79b9_7f4a_7c15u64;
+		let mut synchronizedResponses = 0;
+		let mut finishedLiterals = 0;
+		for _ in 0..150_000
+		{
+			let mut content = Vec::new();
+			for index in 0..24
+			{
+				random ^= random << 13;
+				random ^= random >> 7;
+				random ^= random << 17;
+				content.extend_from_slice(if (index == 0) {"* "} else {TOKENS[(random >> 32) as usize % TOKENS.len()]}.as_bytes());
+			}
+			let mut scanner = ImapResponseScanner::new();
+			assert!(scanner.bytes_accept(GREETING.as_bytes()));
+			let mut responseStart = 0;
+			let mut position = 0;
+			for line in content.split_inclusive(|byte| *byte == b'\n').filter(|line| line.ends_with(b"\n"))
+			{
+				position += line.len();
+				if (!scanner.bytes_accept(line))
+				{
+					break;
+				}
+				match imap_proto::parser::parse_response(&content[responseStart..position])
+				{
+					Ok(_) =>
+					{
+						assert!(matches!(scanner.state,ImapResponseState::Start),"{:?}",String::from_utf8_lossy(&content));
+						finishedLiterals += usize::from(content[responseStart..position].contains(&b'{'));
+						synchronizedResponses += 1;
+						responseStart = position;
+					},
+					Err(error) if format!("{error:?}").starts_with("Incomplete") =>
+					{
+						assert!(!matches!(scanner.state,ImapResponseState::Start),"{:?}",String::from_utf8_lossy(&content));
+					},
+					Err(_) => break,
+				}
+			}
+		}
+		assert!(synchronizedResponses > 1_000,"{synchronizedResponses}");
+		assert!(finishedLiterals > 10,"{finishedLiterals}");
+	}
+
+	#[test]
+	fn imapClient_survivesNestedStructures()
+	{
+		let extensions = |depth: usize| format!(
+			"* 1 FETCH (UID 7 BODYSTRUCTURE (\"A\" \"B\" NIL NIL NIL \"7BIT\" 1 NIL NIL NIL NIL {}1{}))\r\na1 OK done\r\n",
+			"(".repeat(depth),
+			")".repeat(depth),
+		);
+		let login_get = |responses: String| {
+			let (stream,_) = RecordingStream::new(format!("{GREETING}{responses}").into_bytes());
+			let mut client = imap::Client::new(boundedStream_get(stream));
+			client.read_greeting()?;
+			return client.login("user","password").map(|_| ()).map_err(|error| error.0);
+		};
+
+		// Default stack of the threads which run the IMAP operations.
+		std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(move || {
+			let multiparts = ImapLimits::RESPONSE_DEPTH_MAXIMUM - 1;
+			assert!(login_get(extensions(ImapLimits::RESPONSE_DEPTH_MAXIMUM - 2)).is_ok());
+			assert!(login_get(format!("{}\r\na1 OK done\r\n",nestedStructure_get(multiparts))).is_err());
+			// The parser needs more stack for these than for any other part.
+			let message = "(\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 1 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) ";
+			assert!(login_get(format!("* 1 FETCH (BODYSTRUCTURE {}\r\n",message.repeat(multiparts - 1))).is_err());
+			assert!(matches!(
+				login_get(format!("* 1 FETCH (BODYSTRUCTURE {}\r\n",message.repeat(100_000))),
+				Err(Error::Io(_)),
+			));
+			assert!(matches!(login_get(extensions(1_000_000)),Err(Error::Io(_))));
+			assert!(matches!(login_get(nestedStructure_get(1_000_000) + "\r\n"),Err(Error::Io(_))));
+		}).unwrap().join().unwrap();
+	}
+
+	#[test]
+	fn imapSession_isNotReadAgainAfterAnUnreadableResponse()
+	{
+		let responses = format!(
+			"{GREETING}a1 OK Logged in\r\n* 1 FETCH (UNKNOWN {{200000}}\r\n{}\r\n",
+			nestedStructure_get(100_000),
+		);
+		let (stream,commands) = RecordingStream::new(responses.into_bytes());
+		let mut client = imap::Client::new(boundedStream_get(stream));
+		client.read_greeting().unwrap();
+		let mut session = client.login("user","password").map_err(|error| error.0).unwrap();
+		let result = session.select("Alerts");
+		assert!(result.is_err());
+		ImapProxy::session_close(session,result.is_ok());
+
+		assert!(!String::from_utf8(commands.lock().unwrap().clone()).unwrap().contains("LOGOUT"));
+	}
+
+	#[test]
+	fn imapStream_stopsASlowServerAtTheDeadline()
+	{
+		struct DrippingReader;
+
+		impl Read for DrippingReader
+		{
+			fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize>
+			{
+				std::thread::sleep(Duration::from_millis(5));
+				buffer[0] = b'a';
+				return Ok(1);
+			}
+		}
+
+		let mut stream = BoundedImapStream::new(DrippingReader,Instant::now() + Duration::from_millis(50));
+		let error = stream.read_to_end(&mut Vec::new()).unwrap_err();
+		assert_eq!(error.kind(),std::io::ErrorKind::TimedOut);
+	}
+
+	/// Decoding these megabytes would take hours: this delay only tells it from a finished work.
+	fn finished_require<Output: Send + 'static>(work: impl FnOnce() -> Output + Send + 'static) -> Output
+	{
+		let (sender,receiver) = std::sync::mpsc::channel();
+		std::thread::spawn(move || sender.send(work()));
+		return receiver.recv_timeout(Duration::from_secs(120)).unwrap();
+	}
+
+	fn oversizedValue_get() -> String
+	{
+		return "=?".repeat(4 * 1024 * 1024);
+	}
+
+	#[test]
+	fn mailContent_staysReadableWithAnOversizedSubject()
+	{
+		let mail = finished_require(|| {
+			let raw = format!(
+				"Subject: {}\r\nFrom: sender@example.com\r\nTo: receiver@example.com\r\nContent-Type: text/plain\r\n\r\nreadable",
+				oversizedValue_get(),
+			);
+			let responses = format!(
+				concat!(
+					"{}a1 OK Logged in\r\n",
+					"* OK [UIDVALIDITY 42] UIDs valid\r\n",
+					"a2 OK [READ-WRITE] Select completed\r\n",
+					"* 1 FETCH (UID 7 RFC822.SIZE {} BODY[]<0> {{{}}}\r\n{})\r\n",
+					"a3 OK Fetch completed\r\n",
+				),
+				GREETING,raw.len(),raw.len(),raw,
+			);
+			let (stream,_) = RecordingStream::new(responses.into_bytes());
+			let mut client = imap::Client::new(boundedStream_get(stream));
+			client.read_greeting().unwrap();
+			let mut session = client.login("user","password").map_err(|error| error.0).unwrap();
+			let key = ImapMailKey {boxName: "Alerts".to_string(),uidValidity: 42,uid: 7};
+			return ImapProxy::mailContentFromSession_get(&mut session,&key,&ImapWorkBudget::new()).unwrap();
+		});
+
+		assert!(mail.subject.is_none());
+		assert_eq!((mail.from.as_str(),mail.to.as_str()),("sender@example.com","receiver@example.com"));
+		assert!(matches!(mail.content,ImapMailContentType::Text(ref text) if text == "readable"));
+	}
+
+	#[test]
+	fn mailboxSync_keepsMailsWhoseHeadersAreCut()
+	{
+		let header = format!("From: sender@example.com\r\nSubject: a\r\n {}",oversizedValue_get());
+		let header = &header[..=ImapLimits::HEADER_MAXIMUM_BYTES];
+		let responses = format!(
+			concat!(
+				"{}a1 OK Logged in\r\n",
+				"* 1 FETCH (UID 7 BODY[HEADER.FIELDS (SUBJECT FROM TO)]<0> {{{}}}\r\n{})\r\n",
+				"a2 OK Fetch completed\r\n",
+			),
+			GREETING,header.len(),header,
+		);
+		let (stream,_) = RecordingStream::new(responses.into_bytes());
+		let mut client = imap::Client::new(boundedStream_get(stream));
+		client.read_greeting().unwrap();
+		let mut session = client.login("user","password").map_err(|error| error.0).unwrap();
+		let mails = ImapMailParser::headers_get(&mut session,[7].into(),&mut ImapWorkBudget::new(),0).unwrap();
+
+		assert_eq!(mails.len(),1);
+		assert_eq!(mails[0].from,"sender@example.com");
+		assert!(mails[0].subject.is_none());
+	}
+
+	#[test]
+	fn mailParser_removesOversizedHeadersFromEveryPart()
+	{
+		let limits = [
+			("Subject",ImapLimits::MAIL_HEADER_VALUE_MAXIMUM_BYTES),
+			("Date",ImapLimits::MAIL_HEADER_VALUE_MAXIMUM_BYTES),
+			("content-transfer-encoding",ImapLimits::MAIL_MIME_HEADER_VALUE_MAXIMUM_BYTES),
+			("Content-Disposition",ImapLimits::MAIL_MIME_HEADER_VALUE_MAXIMUM_BYTES),
+			("Content-ID",ImapLimits::MAIL_MIME_HEADER_VALUE_MAXIMUM_BYTES),
+		];
+		for (size,isKept) in [(0,true),(1,false)]
+		{
+			let headers = limits.iter().map(|(name,maximum)| format!("{name}: {}\r\n","a".repeat(maximum + size))).collect::<String>();
+			let raw = format!(
+				"{headers}Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n{headers}Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n{headers}\r\nbody",
+			);
+			let parsed = ImapMailParser::mail_parse(raw.as_bytes()).unwrap();
+			let inner = &parsed.subparts[0].subparts[0];
+			assert_eq!(inner.get_body().unwrap(),"body");
+			for part in [&parsed,&parsed.subparts[0],inner]
+			{
+				for (name,_) in limits
+				{
+					assert_eq!(part.headers.get_first_value(name).is_some(),isKept,"{name}");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn mailParser_boundsPartsAndBoundaries()
+	{
+		let parts_get = |boundary: &str,count: usize| format!(
+			"Content-Type: multipart/mixed; boundary={boundary}\r\n\r\n{}",
+			format!("--{}\n",boundary.trim_matches('"')).repeat(count),
+		);
+		for boundary in ["\"\"","-","part"]
+		{
+			assert!(ImapMailParser::mail_parse(parts_get(boundary,ImapLimits::MAIL_DELIMITER_MAXIMUM).as_bytes()).is_ok());
+			assert!(matches!(
+				ImapMailParser::mail_parse(parts_get(boundary,ImapLimits::MAIL_DELIMITER_MAXIMUM + 1).as_bytes()),
+				Err(ImapError::RESOURCE_LIMIT),
+			));
+		}
+
+		let accepted = "b".repeat(ImapLimits::MAIL_BOUNDARY_MAXIMUM_BYTES);
+		assert_eq!(ImapMailParser::mail_parse((parts_get(&accepted,3) + "end").as_bytes()).unwrap().subparts.len(),3);
+		let half = "b".repeat(ImapLimits::MAIL_BOUNDARY_MAXIMUM_BYTES / 2 + 1);
+		for parameters in [
+			format!("boundary={accepted}b"),
+			format!("\r\n boundary=\"{accepted}b\""),
+			format!("boundary*0={half};\r\n\tboundary*1={half}"),
+			format!("boundary*0*=utf-8''{half}; boundary*1*={half}"),
+			format!("=?utf-8?Q?boundary=3D{accepted}b?="),
+			format!("name={}","n".repeat(ImapLimits::MAIL_MIME_HEADER_VALUE_MAXIMUM_BYTES)),
+		]
+		{
+			for raw in [
+				format!("Subject: a\r\ncontent-type: multipart/mixed; {parameters}\r\n\r\nbody"),
+				format!("Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\nContent-Type: multipart/mixed; {parameters}\r\n\r\nbody"),
+			]
+			{
+				assert!(matches!(ImapMailParser::mail_parse(raw.as_bytes()),Err(ImapError::RESOURCE_LIMIT)),"{parameters}");
+			}
+		}
 	}
 
 	#[test]

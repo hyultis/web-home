@@ -74,29 +74,23 @@ pub enum ModuleReturnUpdate
 	OUTDATED(ModuleContent)
 }
 
+impl ModuleReturnUpdate
+{
+	#[cfg(feature = "ssr")]
+	fn fromUpdate(config: &mut Hconfig::HConfig::HConfig, content: ModuleContent, overwrite: bool) -> Result<Self, ModuleApiError>
+	{
+		let outdated = ModuleContent::batch_update(config,vec![content],overwrite).map_err(ModuleApiError::fromModuleError)?;
+		return Ok(outdated.into_iter().next().map_or(Self::OK,Self::OUTDATED));
+	}
+}
 
 /// api function that update one module content based on ModuleID and their last fetch
 #[server]
 pub async fn API_module_update(content: ModuleContent, overwrite:bool) -> Result<ModuleReturnUpdate, ModuleApiError>
 {
 	use crate::api::login::user_back::AuthenticatedUser;
-	use crate::api::modules::components::ModuleErrors;
 	let mut mutation = AuthenticatedUser::mutation_begin().await.map_err(ModuleApiError::fromUserBackError)?;
-	let config = mutation.config_getMut();
-	let mut content = content;
-	ModuleContent::batch_validate(config,std::slice::from_ref(&content)).map_err(ModuleApiError::fromModuleError)?;
-
-	match content.update(config,overwrite) {
-		Ok(_) => {}
-		Err(ModuleErrors::SavedIsNewer) => { // never send if overwrite is true
-			if content.retrieve(config).is_ok() {
-				return Ok(ModuleReturnUpdate::OUTDATED(content));
-			}
-		},
-		Err(err) => return Err(ModuleApiError::fromModuleError(err)),
-	}
-
-	return Ok(ModuleReturnUpdate::OK);
+	return ModuleReturnUpdate::fromUpdate(mutation.config_getMut(),content,overwrite);
 }
 
 /// Atomically creates or updates one opaque module only when its persisted state still matches the client base.
@@ -111,7 +105,6 @@ pub async fn API_module_updateIfCurrent(
 	use crate::api::modules::components::ModuleErrors;
 	let mut mutation = AuthenticatedUser::mutation_begin().await.map_err(ModuleApiError::fromUserBackError)?;
 	let config = mutation.config_getMut();
-	ModuleContent::batch_validate(config,std::slice::from_ref(&content)).map_err(ModuleApiError::fromModuleError)?;
 	let mut current = ModuleContent::newFromName(&content.id);
 	match current.retrieve(config)
 	{
@@ -121,9 +114,7 @@ pub async fn API_module_updateIfCurrent(
 			{
 				return Err(ModuleApiError::SERVER_ERROR);
 			}
-			return content.update(config,false)
-				.map(|_| ModuleReturnUpdate::OK)
-				.map_err(ModuleApiError::fromModuleError);
+			return ModuleReturnUpdate::fromUpdate(config,content,false);
 		},
 		Err(ModuleErrors::Empty) => return Err(ModuleApiError::NOT_FOUND),
 		Err(error) => return Err(ModuleApiError::fromModuleError(error)),
@@ -136,12 +127,7 @@ pub async fn API_module_updateIfCurrent(
 	{
 		return Err(ModuleApiError::SERVER_ERROR);
 	}
-	match content.update(config,false)
-	{
-		Ok(()) => return Ok(ModuleReturnUpdate::OK),
-		Err(ModuleErrors::SavedIsNewer) => return Ok(ModuleReturnUpdate::OUTDATED(current)),
-		Err(error) => return Err(ModuleApiError::fromModuleError(error)),
-	}
+	return ModuleReturnUpdate::fromUpdate(config,content,false);
 }
 
 /// api function that updates module content based on ModuleID and their last fetch
@@ -149,25 +135,12 @@ pub async fn API_module_updateIfCurrent(
 pub async fn API_modules_update(contents: Vec<ModuleContent>, overwrite:bool) -> Result<HashMap<ModuleID,ModuleReturnUpdate>, ModuleApiError>
 {
 	use crate::api::login::user_back::AuthenticatedUser;
-	use crate::api::modules::components::ModuleErrors;
 	let mut mutation = AuthenticatedUser::mutation_begin().await.map_err(ModuleApiError::fromUserBackError)?;
-	let config = mutation.config_getMut();
-	let mut returning = HashMap::new();
-	ModuleContent::batch_validate(config,&contents).map_err(ModuleApiError::fromModuleError)?;
+	let outdated = ModuleContent::batch_update(mutation.config_getMut(),contents,overwrite).map_err(ModuleApiError::fromModuleError)?;
 
-	for mut content in contents {
-		match content.update(config,overwrite) {
-			Ok(_) => {}
-			Err(ModuleErrors::SavedIsNewer) => { // never send if overwrite is true
-				if content.retrieve(config).is_ok() {
-					returning.insert(content.id.clone(), ModuleReturnUpdate::OUTDATED(content));
-				}
-			},
-			Err(err) => return Err(ModuleApiError::fromModuleError(err)),
-		}
-	}
-
-	return Ok(returning);
+	return Ok(outdated.into_iter()
+		.map(|content| (content.id.clone(),ModuleReturnUpdate::OUTDATED(content)))
+		.collect());
 }
 
 #[derive(Serialize, Deserialize)]

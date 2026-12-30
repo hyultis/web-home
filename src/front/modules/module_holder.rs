@@ -97,7 +97,8 @@ mod tests
 	use crate::front::utils::all_front_enum::AllFrontErrorEnum;
 	use crate::front::utils::users_data::ClientCryptoContext;
 	use leptoaster::ToasterContext;
-	use leptos::prelude::{ArcRwSignal,GetUntracked,Owner,WithUntracked};
+	use leptos::prelude::{ArcRwSignal,GetUntracked,Owner,Update,WithUntracked};
+	use crate::front::modules::components::Cacheable;
 
 	use super::ModuleHolder;
 
@@ -142,7 +143,7 @@ mod tests
 	{
 		let holder = ModuleHolder::new();
 		let crypto = ClientCryptoContext::test_get();
-		let prepared = holder.network_modules_update_prepare(&crypto).unwrap();
+		let prepared = holder.network_modules_update_prepare(&crypto,None).unwrap();
 
 		assert!(!prepared.is_empty());
 		assert!(prepared.iter().all(|content| crypto.decrypt(&content.content).is_ok()));
@@ -542,6 +543,59 @@ mod tests
 	}
 
 	#[test]
+	fn editionCancel_restoresChangedModulesAndDropsAddedOnes()
+	{
+		let parentOwner = Owner::new();
+		parentOwner.with(|| {
+			let mut holder = ModuleHolder::new();
+			let (epoch,_) = holder.lifecycle_open_inner();
+			let movedId = ModuleID {id: "moved".to_string()};
+			let untouchedId = ModuleID {id: "untouched".to_string()};
+			for (id,position) in [(&movedId,[10,20]),(&untouchedId,[400,0])]
+			{
+				let content = ModuleContent {
+					id: id.clone(),
+					typeModule: "TODO".to_string(),
+					timestamp: 5,
+					content: "\"before\"".to_string(),
+					pos: position,
+					size: [150,150],
+					depth: 1,
+				};
+				let module = ModuleType::newFromModuleContent(&content).unwrap();
+				holder._blocks.insert(id.clone(),ArcRwSignal::new(ModulePositions::newFromModuleContent(content,module)));
+			}
+			let before = holder._blocks[&movedId].with_untracked(ModulePositions::export);
+			let linksBefore = holder._links.export().content;
+
+			holder.edition_start();
+			holder.blocks_insert(epoch,ModulePositions::new(ModuleType::TODO(Todo::new())));
+			holder._links.import(ModuleContent {
+				timestamp: i64::MAX,
+				content: r#"[{"label":"added","url":"https://example.com/"}]"#.to_string(),
+				..Default::default()
+			});
+			holder._blocks[&movedId].update(|module| {
+				module.position_set([700,700]);
+				module.depth_set(9);
+				module.inner().cache_getUpdate().update(|cache| cache.update());
+			});
+			let restored = holder.edition_cancel();
+
+			let after = holder._blocks[&movedId].with_untracked(ModulePositions::export);
+			assert_eq!(holder._blocks.len(),2);
+			assert_eq!((after.pos,after.size,after.depth),(before.pos,before.size,before.depth));
+			assert_eq!(after.content,before.content);
+			assert!(after.timestamp > before.timestamp);
+			assert_eq!(holder._links.export().content,linksBefore);
+			assert!(restored.contains(&movedId) && !restored.contains(&untouchedId));
+			assert_eq!(restored.len(),2);
+			assert!(holder.edition_cancel().is_empty());
+		});
+		parentOwner.cleanup();
+	}
+
+	#[test]
 	fn newModule_isPlacedBelowCollisionAndAboveExistingDepths()
 	{
 		let parentOwner = Owner::new();
@@ -645,8 +699,17 @@ mod tests
 	}
 }
 
+/// State exported when the edition starts, to be able to cancel it.
+struct ModuleEdition
+{
+	links: ModuleContent,
+	blocks: HashMap<ModuleID, ModuleContent>,
+	added: Vec<ModuleID>,
+}
+
 pub struct ModuleHolder
 {
+	_edition: Option<ModuleEdition>,
 	_links: LinksHolder,
 	_aiConfig: AiConfigHolder,
 	_aiConfigReady: bool,
@@ -680,6 +743,7 @@ impl ModuleHolder
 	fn new() -> Self
 	{
 		Self {
+			_edition: None,
 			_links: LinksHolder::new(),
 			_aiConfig: AiConfigHolder::new(),
 			_aiConfigReady: false,
@@ -2183,6 +2247,7 @@ impl ModuleHolder
 		let owner = self._taskOwner.take();
 		self._crons.clear();
 		self._moduleActions = None;
+		self._edition = None;
 		self._blocks.clear();
 		self._links = LinksHolder::new();
 		self._aiConfig = AiConfigHolder::new();
@@ -2385,7 +2450,16 @@ impl ModuleHolder
 	{
 		return Self::network_deferredCall_inner(
 			moduleHolder,
-			|holder, crypto| holder.network_modules_update_prepare(crypto).map(|modules| (modules, true)),
+			|holder, crypto| holder.network_modules_update_prepare(crypto,None).map(|modules| (modules, true)),
+			Self::network_modules_update_async,
+		);
+	}
+
+	fn network_modules_updateSome_caller(moduleHolder: ArcRwSignal<ModuleHolder>, modules: Vec<ModuleID>) -> Option<ApiCall>
+	{
+		return Self::network_deferredCall_inner(
+			moduleHolder,
+			move |holder, crypto| holder.network_modules_update_prepare(crypto,Some(&modules)).map(|modules| (modules, true)),
 			Self::network_modules_update_async,
 		);
 	}
@@ -2393,16 +2467,22 @@ impl ModuleHolder
 	fn network_modules_update_prepare(
 		&self,
 		crypto: &ClientCryptoContext,
+		only: Option<&[ModuleID]>,
 	) -> Result<Vec<ModuleContent>, AllFrontErrorEnum>
 	{
 		let mut moduleToUpdateData = vec![];
 
-		let mut thisModuleContent = self._links.export();
-		Self::export_crypt_content(&mut thisModuleContent, crypto)?;
-		thisModuleContent.id = self._links.id_get();
-		moduleToUpdateData.push(thisModuleContent);
+		let isIncluded = |id: &ModuleID| only.is_none_or(|only| only.contains(id));
 
-		for (key, oneModule) in self._blocks.iter()
+		if (isIncluded(&self._links.id_get()))
+		{
+			let mut thisModuleContent = self._links.export();
+			Self::export_crypt_content(&mut thisModuleContent, crypto)?;
+			thisModuleContent.id = self._links.id_get();
+			moduleToUpdateData.push(thisModuleContent);
+		}
+
+		for (key, oneModule) in self._blocks.iter().filter(|(key,_)| isIncluded(key))
 		{
 			let mut thisModuleContent =oneModule.with_untracked(|module| module.export());
 			Self::export_crypt_content(&mut thisModuleContent, crypto)?;
@@ -3012,6 +3092,69 @@ impl ModuleHolder
 		return blocks;
 	}
 
+	pub(crate) fn edition_start(&mut self)
+	{
+		self._edition = Some(ModuleEdition {
+			links: self._links.export(),
+			blocks: self._blocks.iter()
+				.map(|(id,module)| (id.clone(),module.with_untracked(ModulePositions::export)))
+				.collect(),
+			added: Vec::new(),
+		});
+	}
+
+	pub(crate) fn edition_end(&mut self)
+	{
+		self._edition = None;
+	}
+
+	/// Restores the state from before the edition, returns what differs and must be saved again.
+	/// A removed module is not concerned: its removal is immediate.
+	fn edition_cancel(&mut self) -> Vec<ModuleID>
+	{
+		let Some(edition) = self._edition.take() else {return Vec::new()};
+		let mut restored = Vec::new();
+		for id in edition.added
+		{
+			self._crons.remove(&id);
+			self._blocks.remove(&id);
+		}
+		if (self._links.cache_time() != edition.links.timestamp)
+		{
+			self._links.import(edition.links);
+			self._links.cache_getUpdate().update(|cache| cache.update());
+			restored.push(self._links.id_get());
+		}
+		for (id,before) in edition.blocks
+		{
+			let Some(module) = self._blocks.get(&id) else {continue};
+			if (module.try_update(|module| module.edition_restore(before)).unwrap_or(false))
+			{
+				restored.push(id);
+			}
+		}
+		return restored;
+	}
+
+	pub(crate) async fn edition_cancelAndSave(epoch: ModuleHolderEpoch, toaster: ToasterContext)
+	{
+		let restored = Self::getSingleton().try_update(|holder| {
+			return holder.lifecycle_epoch_isActive(epoch).then(|| holder.edition_cancel());
+		}).flatten();
+		let Some(restored) = restored else {return};
+		if (restored.is_empty())
+		{
+			toaster_helpers::toastingSuccess(&toaster,AllFrontUIEnum::HOME_CHANGE_CANCEL).await;
+			return;
+		}
+		Self::module_refresh(epoch,restored.clone(),toaster.clone());
+		Self::network_deferredCall(
+			Self::getSingleton(),epoch,toaster,
+			|holder| Self::network_modules_updateSome_caller(holder,restored),
+			Some(AllFrontUIEnum::HOME_CHANGE_CANCEL),
+		).await;
+	}
+
 	pub(crate) fn blocks_insert(&mut self, epoch: ModuleHolderEpoch, newmodule: ModulePositions<ModuleType>)
 	{
 		if (!self.lifecycle_epoch_isActive(epoch))
@@ -3024,7 +3167,12 @@ impl ModuleHolder
 		let Some(position) = modulePosition_freeFind(newmodule.rect_get(),&occupied) else {return};
 		newmodule.position_set(position);
 		newmodule.depth_set(self.layout_frontDepthNext());
-		self._blocks.insert(ModuleID::new(), ArcRwSignal::new(newmodule));
+		let moduleId = ModuleID::new();
+		if let Some(edition) = &mut self._edition
+		{
+			edition.added.push(moduleId.clone());
+		}
+		self._blocks.insert(moduleId, ArcRwSignal::new(newmodule));
 		self._blockNb += 1;
 	}
 

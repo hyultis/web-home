@@ -136,6 +136,7 @@ pub fn Home() -> impl IntoView
 	let editModeActivateFn = move |_| {
 
 		HWebTrace!("editModeActivateFn");
+		let _ = ModuleHolder::getSingleton().try_update(ModuleHolder::edition_start);
 		editMode.update(|content| {
 			*content = true;
 		});
@@ -264,7 +265,7 @@ fn editMode_cancel(
 				let editModeInnerValidate = editModeInnerValidate.clone();
 				let toasterInnerValidate = toasterInnerValidate.clone();
 				ModuleHolder::task_spawn(lifecycleEpoch, async move {
-					ModuleHolder::network_deferredCall(ModuleHolder::getSingleton(), lifecycleEpoch, toasterInnerValidate.clone(), |holder|ModuleHolder::network_modules_retrieve_caller(holder,false), Some(AllFrontUIEnum::HOME_CHANGE_CANCEL)).await;
+					ModuleHolder::edition_cancelAndSave(lifecycleEpoch, toasterInnerValidate.clone()).await;
 					if (ModuleHolder::lifecycle_isActive(lifecycleEpoch))
 					{
 						editModeInnerValidate.update(|content| {
@@ -300,6 +301,7 @@ fn editMode_validate(
 					ModuleHolder::network_deferredCall(ModuleHolder::getSingleton(), lifecycleEpoch, toasterInnerValidate.clone(), |holder|ModuleHolder::network_modules_update_caller(holder), Some(AllFrontUIEnum::HOME_CHANGE_OK)).await;
 					if (ModuleHolder::lifecycle_isActive(lifecycleEpoch))
 					{
+						let _ = ModuleHolder::getSingleton().try_update(ModuleHolder::edition_end);
 						editModeInnerValidate.update(|content| {
 							*content = false;
 						});

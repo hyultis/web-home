@@ -265,6 +265,31 @@ impl<module: moduleContent> ModulePositions<module>
 		self._module.import(import);
 	}
 
+	/// Puts back the state exported before the edition, returns false if nothing changed since.
+	/// The restored state is dated now, because an automatic save may have stored the edited layout.
+	pub(super) fn edition_restore(&mut self, before: ModuleContent) -> bool
+	{
+		let current = self.export();
+		if (current.timestamp == before.timestamp
+			&& current.pos == before.pos
+			&& current.size == before.size
+			&& current.depth == before.depth)
+		{
+			return false;
+		}
+		self._pos.set(before.pos);
+		self._size.set(before.size);
+		self._depth.set(before.depth);
+		// A content already exchanged with the server since then (an AI action) is not part of the edition.
+		let savedMeanwhile = self._module.cache_getSended().get_untracked().get() > before.timestamp;
+		if (!savedMeanwhile && current.content != before.content)
+		{
+			self._module.import(before);
+		}
+		self._module.cache_getUpdate().update(|cache| cache.update());
+		return true;
+	}
+
 	pub fn draw(
 		&self,
 		editMode: RwSignal<bool>,

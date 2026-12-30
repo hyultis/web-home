@@ -6,7 +6,7 @@ use super::caldav::CalDavClient;
 use super::domain::{
 	CALENDAR_MAX_COLLECTIONS,CalendarCollection,CalendarConfig,CalendarCreateInput,CalendarCreateMoment,CalendarEditScope,CalendarEvent,
 	CalendarConfigError,CalendarHolidayError,CalendarMoment,CalendarRecurrence,CalendarRecurrenceEnd,
-	CalendarRecurrenceFrequency,CalendarRejectedReason,CalendarViewMode,
+	CalendarRecurrenceFrequency,CalendarRejectedEvent,CalendarRejectedReason,CalendarViewMode,
 };
 use crate::api::modules::components::ModuleID;
 use crate::front::modules::components::{Cache,FieldHelper,FieldHelperType,ModuleConfigSession};
@@ -21,11 +21,11 @@ use leptoaster::expect_toaster;
 use leptos::html::Div;
 use leptos::prelude::{
 	ArcRwSignal,AriaAttributes,BindAttribute,ClassAttribute,CollectView,Effect,ElementChild,Get,GetUntracked,
-	GlobalAttributes,IntoAny,NodeRef,NodeRefAttribute,OnAttribute,PropAttribute,RwSignal,Set,StyleAttribute,Update,
+	GlobalAttributes,IntoAny,Memo,NodeRef,NodeRefAttribute,OnAttribute,PropAttribute,RwSignal,Set,StyleAttribute,Update,With,
 	event_target_checked,on_cleanup,use_context,
 };
 use leptos::{component,view,IntoView};
-use std::collections::{HashMap,HashSet};
+use std::collections::{BTreeMap,HashMap,HashSet};
 use time::{Date,Duration,Month,PrimitiveDateTime,Time,Weekday};
 #[cfg(not(feature = "hydrate"))]
 use time::OffsetDateTime;
@@ -408,7 +408,7 @@ fn CalendarContentDraw(
 	let scrollState = RwSignal::new(CalendarScrollState::default());
 	let scrollRuntime = runtime.clone();
 	Effect::new(move |_| {
-		let period = scrollRuntime.get().period;
+		let period = scrollRuntime.with(|runtime| runtime.period);
 		let mut state = scrollState.get_untracked();
 		state.period_apply(period);
 		scrollState.set(state);
@@ -475,6 +475,13 @@ fn CalendarContentDraw(
 	let weekPressedConfig = config.clone();
 	let labelRuntime = runtime.clone();
 	let statusRuntime = runtime.clone();
+	let statusState = Memo::new(move |_| statusRuntime.with(CalendarStatusState::from_runtime));
+	let gridStateConfig = config.clone();
+	let gridState = Memo::new(move |_| gridRuntime.with(|runtime| {
+		gridStateConfig.with(|config| CalendarGridState::new(runtime,config))
+	}));
+	let loadingRuntime = runtime.clone();
+	let loading = Memo::new(move |_| loadingRuntime.with(CalendarRuntime::isLoading));
 	let gridScrollRuntime = runtime.clone();
 	let viewSwitchLabelId = format!("calendar-view-switch-{}",moduleId.id);
 	let viewSwitchLabelledBy = viewSwitchLabelId.clone();
@@ -498,7 +505,13 @@ fn CalendarContentDraw(
 						<i class="iconoir-plus" aria-hidden="true"></i>
 						<span class="visually_hidden"><TranslateText key="MODULE_CALENDAR_CREATE"/></span>
 					</button>
-					<button type="button" class="module_title_action" on:click=refresh>
+					<button
+						type="button"
+						class="module_title_action"
+						class:module_calendar_refreshing=move || loading.get()
+						aria-busy=move || loading.get().to_string()
+						on:click=refresh
+					>
 						<i class="iconoir-refresh" aria-hidden="true"></i>
 						<span class="visually_hidden"><TranslateText key="MODULE_CALENDAR_REFRESH"/></span>
 					</button>
@@ -533,7 +546,7 @@ fn CalendarContentDraw(
 					><TranslateText key="MODULE_CALENDAR_WEEK"/></button>
 				</div>
 			</div>
-			{move || calendarStatus_view(&statusRuntime.get())}
+			{move || calendarStatus_view(&statusState.get())}
 			<div
 				class="module_calendar_grid_container"
 				node_ref=gridRef
@@ -542,7 +555,7 @@ fn CalendarContentDraw(
 				)
 			>
 				{move || calendarGrid_view(
-					gridConfig.clone(),&gridRuntime.get(),gridActions.clone(),gridId.clone(),gridDialog.clone(),
+					gridConfig.clone(),&gridState.get(),gridActions.clone(),gridId.clone(),gridDialog.clone(),
 				)}
 			</div>
 		</div>
@@ -557,45 +570,100 @@ fn calendarPeriodLabel_view(runtime: &CalendarRuntime) -> leptos::prelude::AnyVi
 	}.into_any()
 }
 
-fn calendarStatus_view(runtime: &CalendarRuntime) -> leptos::prelude::AnyView
+/// Displayed notices, compared so that a refresh without change leaves the open details untouched.
+#[derive(Clone,PartialEq)]
+struct CalendarStatusState
+{
+	loadState: CalendarLoadState,
+	isEmpty: bool,
+	stale: bool,
+	partialFailures: usize,
+	rejectedEvents: usize,
+	rejectedSamples: Vec<CalendarRejectedEvent>,
+	holidayError: Option<CalendarHolidayError>,
+}
+
+impl CalendarStatusState
+{
+	fn from_runtime(runtime: &CalendarRuntime) -> Self
+	{
+		return Self {
+			loadState: runtime.loadState,
+			isEmpty: runtime.events.is_empty(),
+			stale: runtime.isStale(),
+			partialFailures: runtime.partialFailures,
+			rejectedEvents: runtime.rejectedEvents,
+			rejectedSamples: runtime.rejectedSamples.clone(),
+			holidayError: runtime.holidayError,
+		};
+	}
+}
+
+/// Everything drawn by the grid, compared to avoid rebuilding it when a refresh brings nothing new.
+#[derive(Clone,PartialEq)]
+struct CalendarGridState
+{
+	anchor: Option<Date>,
+	period: Option<super::domain::CalendarPeriod>,
+	today: Date,
+	viewMode: CalendarViewMode,
+	highlightWeekends: bool,
+	events: Vec<CalendarEvent>,
+	holidays: BTreeMap<Date,Vec<String>>,
+}
+
+impl CalendarGridState
+{
+	fn new(runtime: &CalendarRuntime,config: &CalendarConfig) -> Self
+	{
+		return Self {
+			anchor: runtime.anchor,
+			period: runtime.period,
+			today: browser_today_get(),
+			viewMode: config.viewMode,
+			highlightWeekends: config.highlightWeekends,
+			events: runtime.events.clone(),
+			holidays: runtime.holidays.clone(),
+		};
+	}
+}
+
+fn calendarStatus_view(status: &CalendarStatusState) -> leptos::prelude::AnyView
 {
 	let mut notices = Vec::new();
-	match runtime.loadState
+	match status.loadState
 	{
 		CalendarLoadState::Idle => {},
-		CalendarLoadState::Loading => notices.push(view! {
-			<p class="module_calendar_status" role="status"><TranslateText key="MODULE_CALENDAR_LOADING"/></p>
-		}.into_any()),
 		CalendarLoadState::ConfigurationRequired => notices.push(view! {
 			<p class="module_calendar_status module_calendar_status--warning"><TranslateText key="MODULE_CALENDAR_CONFIGURATION_REQUIRED"/></p>
 		}.into_any()),
 		CalendarLoadState::Error(error) => notices.push(view! {
 			<p class="module_calendar_status module_calendar_status--error" role="alert"><TranslateText key={calDavError_key(error)}/></p>
 		}.into_any()),
-		CalendarLoadState::Ready if runtime.events.is_empty() => notices.push(view! {
+		CalendarLoadState::Ready if status.isEmpty => notices.push(view! {
 			<p class="module_calendar_status"><TranslateText key="MODULE_CALENDAR_EMPTY"/></p>
 		}.into_any()),
 		CalendarLoadState::Ready => {},
 	}
-	if (runtime.stale)
+	if (status.stale)
 	{
 		notices.push(view! {
 			<p class="module_calendar_status module_calendar_status--warning"><TranslateText key="MODULE_CALENDAR_STALE"/></p>
 		}.into_any());
 	}
-	if (runtime.partialFailures > 0)
+	if (status.partialFailures > 0)
 	{
 		notices.push(view! {
 			<p class="module_calendar_status module_calendar_status--warning"><TranslateText key="MODULE_CALENDAR_PARTIAL"/></p>
 		}.into_any());
 	}
-	if (runtime.rejectedEvents > 0)
+	if (status.rejectedEvents > 0)
 	{
 		let parameters = HashMap::from([
-			("count".to_string(),runtime.rejectedEvents.to_string()),
+			("count".to_string(),status.rejectedEvents.to_string()),
 		]);
-		let omitted = runtime.rejectedEvents.saturating_sub(runtime.rejectedSamples.len());
-		let samples = runtime.rejectedSamples.clone();
+		let omitted = status.rejectedEvents.saturating_sub(status.rejectedSamples.len());
+		let samples = status.rejectedSamples.clone();
 		notices.push(view! {
 			<details class="module_calendar_status module_calendar_status--warning module_calendar_rejected">
 				<summary><TranslateText key="MODULE_CALENDAR_REJECTED_EVENTS" params=parameters/></summary>
@@ -623,13 +691,7 @@ fn calendarStatus_view(runtime: &CalendarRuntime) -> leptos::prelude::AnyView
 			</details>
 		}.into_any());
 	}
-	if (runtime.holidayLoading)
-	{
-		notices.push(view! {
-			<p class="module_calendar_status" role="status"><TranslateText key="MODULE_CALENDAR_HOLIDAY_LOADING"/></p>
-		}.into_any());
-	}
-	if let Some(error) = runtime.holidayError
+	if let Some(error) = status.holidayError
 	{
 		notices.push(view! {
 			<p class="module_calendar_status module_calendar_status--warning" role="alert">
@@ -642,30 +704,29 @@ fn calendarStatus_view(runtime: &CalendarRuntime) -> leptos::prelude::AnyView
 
 fn calendarGrid_view(
 	configSignal: ArcRwSignal<CalendarConfig>,
-	runtime: &CalendarRuntime,
+	state: &CalendarGridState,
 	moduleActions: ModuleActionFn,
 	moduleId: ModuleID,
 	dialogManager: DialogManager,
 ) -> leptos::prelude::AnyView
 {
-	let config = configSignal.get_untracked();
-	let Some(period) = runtime.period else {return view!{}.into_any();};
-	let anchor = runtime.anchor.unwrap_or_else(browser_today_get);
+	let Some(period) = state.period else {return view!{}.into_any();};
+	let anchor = state.anchor.unwrap_or_else(browser_today_get);
 	let weekdays = [
 		"MODULE_CALENDAR_WEEKDAY_MON","MODULE_CALENDAR_WEEKDAY_TUE","MODULE_CALENDAR_WEEKDAY_WED",
 		"MODULE_CALENDAR_WEEKDAY_THU","MODULE_CALENDAR_WEEKDAY_FRI","MODULE_CALENDAR_WEEKDAY_SAT",
 		"MODULE_CALENDAR_WEEKDAY_SUN",
 	];
-	let viewClass = if (config.viewMode == CalendarViewMode::Week) {" week"} else {" month"};
+	let viewClass = if (state.viewMode == CalendarViewMode::Week) {" week"} else {" month"};
 	let days = period.days().map(|date| {
-		let events = runtime.events.iter()
+		let events = state.events.iter()
 			.filter(|event| event_overlapsLocalDate(event,date))
 			.cloned()
 			.collect::<Vec<_>>();
-		let outside = config.viewMode == CalendarViewMode::Month && date.month() != anchor.month();
-		let today = date == browser_today_get();
-		let weekend = config.highlightWeekends && matches!(date.weekday(),Weekday::Saturday | Weekday::Sunday);
-		let holidayNames = runtime.holidays.get(&date).cloned().unwrap_or_default();
+		let outside = state.viewMode == CalendarViewMode::Month && date.month() != anchor.month();
+		let today = date == state.today;
+		let weekend = state.highlightWeekends && matches!(date.weekday(),Weekday::Saturday | Weekday::Sunday);
+		let holidayNames = state.holidays.get(&date).cloned().unwrap_or_default();
 		let holiday = !holidayNames.is_empty();
 		let holidayTitle = holidayNames.join(", ");
 		let actions = moduleActions.clone();
@@ -678,7 +739,7 @@ fn calendarGrid_view(
 					{holiday.then(|| view! {
 						<span class="module_calendar_holiday_name" title={holidayTitle}>{holidayNames.join(", ")}</span>
 					})}
-					<span>{if (config.viewMode == CalendarViewMode::Week)
+					<span>{if (state.viewMode == CalendarViewMode::Week)
 						{
 							format!("{:02}/{:02}",date.day(),u8::from(date.month()))
 						}

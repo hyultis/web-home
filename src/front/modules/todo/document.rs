@@ -403,6 +403,61 @@ impl TodoEditorDocument
 		return Some((blockIds,structureChanged));
 	}
 
+	/// Offset inside the text of a block, expressed in the source rebuilt after `block_linesReplace`:
+	/// a styled block keeps its kind, so its marker is not part of the replaced text.
+	pub(super) fn block_sourceOffset_get(&self,id: TodoBlockId,textOffset: usize) -> Option<usize>
+	{
+		return self.block_get(id).map(|block| block.kind.sourcePrefix_get().len()+textOffset);
+	}
+
+	fn range_order(
+		&self,
+		firstId: TodoBlockId,
+		firstByte: usize,
+		secondId: TodoBlockId,
+		secondByte: usize,
+	) -> Option<(usize,usize,usize,usize)>
+	{
+		let first = (self.block_position_get(firstId)?,firstByte);
+		let second = (self.block_position_get(secondId)?,secondByte);
+		let (start,end) = if (first<=second) {(first,second)} else {(second,first)};
+		if (!self.blocks[start.0].text.is_char_boundary(start.1) || !self.blocks[end.0].text.is_char_boundary(end.1))
+		{
+			return None;
+		}
+		return Some((start.0,start.1,end.0,end.1));
+	}
+
+	/// Source of a selection: one line per block, with the marker of every block selected from its start.
+	pub(super) fn range_sourceGet(
+		&self,
+		firstId: TodoBlockId,
+		firstByte: usize,
+		secondId: TodoBlockId,
+		secondByte: usize,
+	) -> Option<String>
+	{
+		let (startPosition,startByte,endPosition,endByte) = self.range_order(firstId,firstByte,secondId,secondByte)?;
+		let startBlock = &self.blocks[startPosition];
+		if (startPosition==endPosition)
+		{
+			return Some(startBlock.text[startByte..endByte].to_string());
+		}
+		let mut lines = Vec::with_capacity(endPosition-startPosition+1);
+		lines.push(if (startByte==0) {startBlock.sourceLine_get()} else {startBlock.text[startByte..].to_string()});
+		lines.extend(self.blocks[startPosition+1..endPosition].iter().map(TodoBlock::sourceLine_get));
+		let endBlock = &self.blocks[endPosition];
+		lines.push(if (endByte==0 && !endBlock.text.is_empty())
+		{
+			String::new()
+		}
+		else
+		{
+			format!("{}{}",endBlock.kind.sourcePrefix_get(),&endBlock.text[..endByte])
+		});
+		return Some(lines.join("\n"));
+	}
+
 	pub(super) fn blocks_sourceOffsetPosition(&self, blockIds: &[TodoBlockId], mut sourceOffset: usize) -> Option<(TodoBlockId,usize)>
 	{
 		for (index,id) in blockIds.iter().enumerate()
@@ -433,30 +488,11 @@ impl TodoEditorDocument
 		replacement: &str,
 	) -> Option<(TodoBlockId,usize)>
 	{
-		let firstPosition = self.block_position_get(firstId)?;
-		let secondPosition = self.block_position_get(secondId)?;
-		let (startPosition,startId,startByte,endPosition,endId,endByte) = if (firstPosition<secondPosition)
-		{
-			(firstPosition,firstId,firstByte,secondPosition,secondId,secondByte)
-		}
-		else if (firstPosition==secondPosition)
-		{
-			(firstPosition,firstId,firstByte.min(secondByte),secondPosition,secondId,firstByte.max(secondByte))
-		}
-		else
-		{
-			(secondPosition,secondId,secondByte,firstPosition,firstId,firstByte)
-		};
-		let startBlock = self.block_get(startId)?;
-		let endBlock = self.block_get(endId)?;
-		if (!startBlock.text.is_char_boundary(startByte) || !endBlock.text.is_char_boundary(endByte))
-		{
-			return None;
-		}
-
-		let prefix = startBlock.text[..startByte].to_string();
-		let suffix = endBlock.text[endByte..].to_string();
-		let focusSourceOffset = prefix.len()+replacement.len();
+		let (startPosition,startByte,endPosition,endByte) = self.range_order(firstId,firstByte,secondId,secondByte)?;
+		let startId = self.blocks[startPosition].id;
+		let endKind = self.blocks[endPosition].kind;
+		let prefix = self.blocks[startPosition].text[..startByte].to_string();
+		let suffix = self.blocks[endPosition].text[endByte..].to_string();
 		let replacementText = format!("{}{}{}",prefix,replacement,suffix);
 		let replacementLineCount = replacementText.split('\n').count();
 		let removedBlockCount = endPosition-startPosition;
@@ -469,6 +505,21 @@ impl TodoEditorDocument
 		{
 			self.blocks.drain(startPosition+1..=endPosition);
 		}
+		if (startByte==0)
+		{
+			let startBlock = &mut self.blocks[startPosition];
+			let firstLine = replacement.split('\n').next().unwrap_or_default();
+			if (TodoBlockKind::markedLine_parse(firstLine,' ').is_some())
+			{
+				// The replacement brings its own marker instead of nesting it in the previous style.
+				startBlock.kind = TodoBlockKind::Paragraph;
+			}
+			else if (replacement.is_empty() && !suffix.is_empty())
+			{
+				startBlock.kind = endKind;
+			}
+		}
+		let focusSourceOffset = self.block_sourceOffset_get(startId,prefix.len()+replacement.len())?;
 		let (blockIds,_) = self.block_linesReplace(startId,&replacementText)?;
 		return self.blocks_sourceOffsetPosition(&blockIds,focusSourceOffset);
 	}
@@ -490,6 +541,20 @@ impl TodoEditorDocument
 		if (atBlockLimit)
 		{
 			return None;
+		}
+
+		if (byteIndex==0 && !block.text.is_empty())
+		{
+			// The existing content keeps its style and state: only an empty block is added above it.
+			let previousKind = block.kind.nextBlock_get();
+			let previousId = TodoBlockId(self.nextBlockId);
+			self.nextBlockId = self.nextBlockId.saturating_add(1);
+			self.blocks.insert(index,TodoBlock {
+				id: previousId,
+				kind: previousKind,
+				text: String::new(),
+			});
+			return Some(TodoEnterResult::Inserted(id));
 		}
 
 		let rightText = block.text.split_off(byteIndex);
@@ -545,6 +610,10 @@ impl TodoEditorDocument
 		}
 		let next = self.blocks.remove(index+1);
 		let block = self.blocks.get_mut(index)?;
+		if (block.kind==TodoBlockKind::Paragraph && block.text.is_empty())
+		{
+			block.kind = next.kind;
+		}
 		let caretIndex = block.text.len();
 		block.text.push_str(&next.text);
 		return Some(caretIndex);
@@ -839,6 +908,68 @@ mod tests
 		assert_eq!(focusId,firstId);
 		assert_eq!(focusByte,3);
 		assert_eq!(document.source_get(),"fiXst");
+	}
+
+	#[test]
+	fn rangeReplacement_inStyledBlockKeepsTheCaretAfterTheInsertedText()
+	{
+		let mut document = TodoEditorDocument::source_parse("* ab");
+		let id = document.blocks_get()[0].id_get();
+
+		assert_eq!(document.block_rangeReplace(id,1,id,1,"XYZ"),Some((id,4)));
+		assert_eq!(document.source_get(),"* aXYZb");
+	}
+
+	#[test]
+	fn rangeSource_keepsMarkersAndRoundTripsThroughPaste()
+	{
+		let mut document = TodoEditorDocument::source_parse("* a\n*x b\n# c\n* ");
+		let ids = document.blocks_get().iter().map(|block| block.id_get()).collect::<Vec<_>>();
+
+		let copied = document.range_sourceGet(ids[1],1,ids[0],0).unwrap();
+		assert_eq!(copied,"* a\n*x b");
+		assert_eq!(document.range_sourceGet(ids[0],1,ids[2],0).unwrap(),"\n*x b\n");
+		assert_eq!(document.range_sourceGet(ids[0],0,ids[0],1).unwrap(),"a");
+		let focus = document.block_rangeReplace(ids[3],0,ids[3],0,&copied).unwrap();
+		assert_eq!(document.source_get(),"* a\n*x b\n# c\n* a\n*x b");
+		assert_eq!(focus,(document.blocks_get()[4].id_get(),1));
+	}
+
+	#[test]
+	fn rangeDeletion_ofFullRowsKeepsTheRemainingRowStyle()
+	{
+		let mut document = TodoEditorDocument::source_parse("first\nsecond\n*x done");
+		let firstId = document.blocks_get()[0].id_get();
+		let lastId = document.blocks_get()[2].id_get();
+
+		assert_eq!(document.block_rangeReplace(firstId,0,lastId,0,""),Some((firstId,0)));
+		assert_eq!(document.source_get(),"*x done");
+	}
+
+	#[test]
+	fn enterAtStart_insertsAnEmptyRowAboveWithoutChangingTheContent()
+	{
+		for (source,expected) in [
+			("# title","\n# title"),
+			("*x done","* \n*x done"),
+			("- item","- \n- item"),
+		]
+		{
+			let mut document = TodoEditorDocument::source_parse(source);
+			let id = document.blocks_get()[0].id_get();
+			assert_eq!(document.block_enter(id,0),Some(TodoEnterResult::Inserted(id)));
+			assert_eq!(document.source_get(),expected);
+		}
+	}
+
+	#[test]
+	fn deleteOnEmptyRow_keepsTheNextRowStyle()
+	{
+		let mut document = TodoEditorDocument::source_parse("\n* task");
+		let id = document.blocks_get()[0].id_get();
+
+		assert_eq!(document.block_mergeNext(id),Some(0));
+		assert_eq!(document.source_get(),"* task");
 	}
 
 	#[test]

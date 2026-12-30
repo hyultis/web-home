@@ -17,10 +17,7 @@ use crate::HWebTrace;
 const COOKIE_MAX_AGE: i64 = 24 * 3600 * 1000;
 #[cfg(any(not(feature="ssr"),test))]
 const CLIENT_CRYPTO_STORAGE_KEY: &str = "webhome-crypto";
-const LEGACY_CRYPTO_COOKIE_NAME: &str = "webhome-crypto";
-const LEGACY_CRYPTO_COOKIE_PATH: &str = "/home";
 const USER_PREFERENCES_COOKIE_NAME: &str = "webhome-preferences";
-const LEGACY_COOKIE_NAME: &str = "webhome";
 const ROOT_COOKIE_PATH: &str = "/";
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -50,8 +47,6 @@ pub(crate) enum ClientCryptoError
 	STORAGE_READ,
 	#[cfg(not(feature="ssr"))]
 	STORAGE_WRITE,
-	#[cfg(not(feature="ssr"))]
-	LEGACY_COOKIE_WRITE,
 }
 
 /// Browser context used to derive the AES key for persisted modules.
@@ -175,15 +170,6 @@ impl ClientCryptoContext
 	fn signPassword_isValid(password: &str) -> bool
 	{
 		return password.chars().count() >= 12;
-	}
-
-	fn legacyCookie_signalGet() -> (Signal<Option<Self>>, WriteSignal<Option<Self>>)
-	{
-		return use_cookie_with_options::<Self, JsonSerdeCodec>(LEGACY_CRYPTO_COOKIE_NAME, UseCookieOptions::default()
-			.max_age(COOKIE_MAX_AGE)
-			.same_site(SameSite::Strict)
-			.secure(true)
-			.path(LEGACY_CRYPTO_COOKIE_PATH));
 	}
 
 	#[cfg(test)]
@@ -708,64 +694,6 @@ impl Default for UserPreferences
 	}
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
-struct LegacyUserData
-{
-	#[serde(default = "LegacyUserData::lang_default")]
-	lang: String,
-	#[serde(default)]
-	userSalt: Option<String>,
-	#[serde(default)]
-	generatedId: Option<String>,
-	#[serde(default)]
-	updateVal: u128,
-}
-
-impl std::fmt::Debug for LegacyUserData
-{
-	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result
-	{
-		return formatter.debug_struct("LegacyUserData")
-			.field("lang", &self.lang)
-			.field("userSalt", &self.userSalt.as_ref().map(|_| "[REDACTED]"))
-			.field("generatedId", &self.generatedId.as_ref().map(|_| "[REDACTED]"))
-			.field("updateVal", &self.updateVal)
-			.finish();
-	}
-}
-
-impl LegacyUserData
-{
-	fn split(self) -> (UserPreferences, Option<ClientCryptoContext>)
-	{
-		let crypto = self.userSalt.map(|userSalt| ClientCryptoContext {
-			userSalt,
-		});
-		let _ = self.generatedId;
-		let preferences = UserPreferences {
-			lang: self.lang,
-			primaryHue: PrimaryHue::default(),
-			connected: crypto.is_some(),
-			updateVal: self.updateVal,
-		};
-		return (preferences, crypto);
-	}
-
-	fn lang_default() -> String
-	{
-		return "EN".to_string();
-	}
-
-	fn cookie_signalGet() -> (Signal<Option<Self>>, WriteSignal<Option<Self>>)
-	{
-		return use_cookie_with_options::<Self, JsonSerdeCodec>(LEGACY_COOKIE_NAME, UseCookieOptions::default()
-			.max_age(COOKIE_MAX_AGE)
-			.same_site(SameSite::Strict)
-			.secure(true)
-			.path(ROOT_COOKIE_PATH));
-	}
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClientDisconnectReason
 {
@@ -785,7 +713,7 @@ impl ClientDisconnectReason
 	}
 }
 
-/// Owns the browser stores involved in the local user state and migration.
+/// Owns the browser stores involved in the local user state.
 #[derive(Clone)]
 pub(crate) struct ClientState
 {
@@ -797,10 +725,6 @@ pub(crate) struct ClientState
 	preferencesPreview: RwSignal<Option<PreferencesPreview>>,
 	passwordRotationRunning: RwSignal<bool>,
 	crypto: ClientCryptoStorage,
-	legacyCrypto: Signal<Option<ClientCryptoContext>>,
-	setLegacyCrypto: WriteSignal<Option<ClientCryptoContext>>,
-	legacy: Signal<Option<LegacyUserData>>,
-	setLegacy: WriteSignal<Option<LegacyUserData>>,
 }
 
 impl ClientState
@@ -823,8 +747,6 @@ impl ClientState
 				}
 			});
 		}
-		let (legacyCrypto, setLegacyCrypto) = ClientCryptoContext::legacyCookie_signalGet();
-		let (legacy, setLegacy) = LegacyUserData::cookie_signalGet();
 		let clientState = Self {
 			preferences: RwSignal::new(initialPreferences),
 			preferencesMirror,
@@ -834,10 +756,6 @@ impl ClientState
 			preferencesPreview: RwSignal::new(None),
 			passwordRotationRunning: RwSignal::new(false),
 			crypto,
-			legacyCrypto,
-			setLegacyCrypto,
-			legacy,
-			setLegacy,
 		};
 		let mirrorState = clientState.clone();
 		Effect::new(move || {
@@ -864,27 +782,11 @@ impl ClientState
 		let defaultLang = defaultLang.into();
 		let preferencesMirror = self.preferencesMirror.get_untracked();
 		let preferencesMirrorWasMissing = preferencesMirror.is_none();
-		let legacy = self.legacy.get_untracked();
-		let legacyHadCrypto = legacy.as_ref().and_then(|legacy| legacy.userSalt.as_ref()).is_some();
-		let (legacyPreferences, legacyCrypto) = match legacy.clone()
-		{
-			Some(legacy) => {
-				let (preferences, crypto) = legacy.split();
-				(Some(preferences), crypto)
-			},
-			None => (None, None),
-		};
-
-		let scopedCrypto = self.legacyCrypto.get_untracked();
-		let localCryptoAvailable = self.crypto.get().is_some()
-			|| scopedCrypto.is_some()
-			|| legacyCrypto.is_some();
 		let mut preferences = preferencesMirror
-			.or(legacyPreferences)
 			.unwrap_or_else(|| UserPreferences::new(defaultLang));
 		preferences.normalize();
 		let connection = preferences.connected
-			|| (preferencesMirrorWasMissing && localCryptoAvailable);
+			|| (preferencesMirrorWasMissing && self.crypto.get().is_some());
 		self.connection.set(connection);
 		preferences.connected = connection;
 		self.preferences_set(preferences);
@@ -899,38 +801,19 @@ impl ClientState
 				preferences.valUpdate();
 				self.preferences_set(preferences);
 			}
-			let clearResult = if (self.crypto.get().is_some() || self.crypto.error_get().is_some())
+			if (self.crypto.get().is_some() || self.crypto.error_get().is_some())
 			{
-				self.crypto.clear()
+				return self.crypto.clear();
 			}
-			else
-			{
-				Ok(())
-			};
-			let legacyClearResult = self.legacyCookies_clear();
-			return clearResult.and(legacyClearResult);
+			return Ok(());
 		}
 
 		if (self.crypto.get().is_none())
 		{
-			if let Some(crypto) = scopedCrypto.clone().or(legacyCrypto)
-			{
-				self.crypto.set(crypto)?;
-			}
-			else if let Some(error) = self.crypto.error_get()
+			if let Some(error) = self.crypto.error_get()
 			{
 				return Err(error);
 			}
-		}
-
-		let cryptoMigrated = self.crypto.get().is_some();
-		if (cryptoMigrated)
-		{
-			self.legacyCookies_clear()?;
-		}
-		else if (legacy.is_some() && !legacyHadCrypto)
-		{
-			self.setLegacy.set(None);
 		}
 		return Ok(());
 	}
@@ -964,12 +847,6 @@ impl ClientState
 		};
 
 		self.crypto.set(crypto).map_err(|_| AccountPreferencesError::STORAGE_FAILED)?;
-		if let Err(error) = self.legacyCookies_clear()
-		{
-			let _ = self.crypto.clear();
-			let _ = error;
-			return Err(AccountPreferencesError::STORAGE_FAILED);
-		}
 		self.connection.set(true);
 		let mut preferences = self.preferences.get_untracked();
 		preferences.lang = accountPreferences.lang;
@@ -983,7 +860,6 @@ impl ClientState
 	pub(crate) fn local_clear(&self) -> Result<(), ClientCryptoError>
 	{
 		let clearResult = self.crypto.clear();
-		let legacyClearResult = self.legacyCookies_clear();
 		self.connection.set(false);
 		let mut preferences = self.preferences.get_untracked();
 		preferences.primaryHue = PrimaryHue::default();
@@ -991,7 +867,7 @@ impl ClientState
 		preferences.valUpdate();
 		self.preferencesPreview.set(None);
 		self.preferences_set(preferences);
-		return clearResult.and(legacyClearResult);
+		return clearResult;
 	}
 
 	pub(crate) fn refresh(&self)
@@ -1267,41 +1143,6 @@ impl ClientState
 		}
 		return None;
 	}
-
-	fn legacyCookies_clear(&self) -> Result<(), ClientCryptoError>
-	{
-		let scopedClearResult = Self::legacyCookie_expire(LEGACY_CRYPTO_COOKIE_NAME, LEGACY_CRYPTO_COOKIE_PATH);
-		let rootClearResult = Self::legacyCookie_expire(LEGACY_COOKIE_NAME, ROOT_COOKIE_PATH);
-		self.setLegacyCrypto.set(None);
-		self.setLegacy.set(None);
-		return scopedClearResult.and(rootClearResult);
-	}
-
-	#[cfg(any(not(feature="ssr"),test))]
-	fn legacyCookie_expiration_get(name: &str, path: &str) -> String
-	{
-		return format!("{}=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path={}; SameSite=Strict; Secure", name, path);
-	}
-
-	#[cfg(feature = "ssr")]
-	fn legacyCookie_expire(_name: &str, _path: &str) -> Result<(), ClientCryptoError>
-	{
-		return Ok(());
-	}
-
-	#[cfg(not(feature = "ssr"))]
-	fn legacyCookie_expire(name: &str, path: &str) -> Result<(), ClientCryptoError>
-	{
-		use wasm_bindgen::JsCast;
-
-		let document = web_sys::window()
-			.ok_or(ClientCryptoError::STORAGE_UNAVAILABLE)?
-			.document()
-			.ok_or(ClientCryptoError::STORAGE_UNAVAILABLE)?;
-		let document: &web_sys::HtmlDocument = document.unchecked_ref();
-		return document.set_cookie(&Self::legacyCookie_expiration_get(name, path))
-			.map_err(|_| ClientCryptoError::LEGACY_COOKIE_WRITE);
-	}
 }
 
 #[cfg(test)]
@@ -1310,69 +1151,13 @@ mod tests
 	use leptos::prelude::{GetUntracked, Owner, Set};
 	use crate::api::login::components::{AccountPreferencesError, PasswordRotationContent, PasswordRotationFinalize};
 	use crate::api::modules::components::ModuleID;
-	use super::{AccountPreferences, ClientCryptoContext, ClientCryptoPending, ClientCryptoStorage, ClientCryptoStorageCompatibility, ClientDisconnectReason, ClientState, LegacyUserData, PreferencesPreview, PrimaryHue, UserPreferences, CLIENT_CRYPTO_STORAGE_KEY, LEGACY_COOKIE_NAME, LEGACY_CRYPTO_COOKIE_NAME, LEGACY_CRYPTO_COOKIE_PATH, ROOT_COOKIE_PATH};
-
-	fn cookiePath_matches(cookiePath: &str, requestPath: &str) -> bool
-	{
-		if (cookiePath == requestPath)
-		{
-			return true;
-		}
-		let Some(remainingPath) = requestPath.strip_prefix(cookiePath) else {return false};
-		return cookiePath.ends_with('/') || remainingPath.starts_with('/');
-	}
+	use super::{AccountPreferences, ClientCryptoContext, ClientCryptoPending, ClientCryptoStorage, ClientCryptoStorageCompatibility, ClientDisconnectReason, ClientState, PreferencesPreview, PrimaryHue, UserPreferences, CLIENT_CRYPTO_STORAGE_KEY};
 
 	#[test]
 	fn signPassword_requiresTwelveCharacters()
 	{
 		assert!(!ClientCryptoContext::signPassword_isValid("12345678901"));
 		assert!(ClientCryptoContext::signPassword_isValid("123456789012"));
-	}
-
-	#[test]
-	fn legacyUserData_splitsSecretFromRootPreferences()
-	{
-		let legacy = LegacyUserData {
-			lang: "FR".to_string(),
-			userSalt: Some("secret".to_string()),
-			generatedId: Some("account".to_string()),
-			updateVal: 7,
-		};
-		let (preferences, crypto) = legacy.split();
-
-		assert_eq!(preferences.lang, "FR");
-		assert_eq!(preferences.primaryHue.get(), PrimaryHue::DEFAULT);
-		assert!(preferences.connected);
-		let crypto = crypto.unwrap();
-		assert_eq!(crypto.userSalt, "secret");
-		assert!(!serde_json::to_string(&crypto).unwrap().contains("generatedId"));
-		assert!(!serde_json::to_string(&preferences).unwrap().contains("userSalt"));
-	}
-
-	#[test]
-	fn legacyCryptoCookiePath_excludesLeptosServerFunctionsDuringMigration()
-	{
-		let serverFnPrefix = option_env!("SERVER_FN_PREFIX").unwrap_or("/api");
-
-		assert_eq!(LEGACY_CRYPTO_COOKIE_PATH, "/home");
-		assert!(!cookiePath_matches(LEGACY_CRYPTO_COOKIE_PATH, serverFnPrefix));
-		assert!(!cookiePath_matches(LEGACY_CRYPTO_COOKIE_PATH, "/api/API_modules_update"));
-		assert!(cookiePath_matches(LEGACY_CRYPTO_COOKIE_PATH, "/home"));
-		assert!(cookiePath_matches(LEGACY_CRYPTO_COOKIE_PATH, "/home/settings"));
-		assert!(!cookiePath_matches(LEGACY_CRYPTO_COOKIE_PATH, "/homepage"));
-	}
-
-	#[test]
-	fn legacyCookieExpiration_targetsHistoricalPath()
-	{
-		let scopedExpiration = ClientState::legacyCookie_expiration_get(LEGACY_CRYPTO_COOKIE_NAME, LEGACY_CRYPTO_COOKIE_PATH);
-		let rootExpiration = ClientState::legacyCookie_expiration_get(LEGACY_COOKIE_NAME, ROOT_COOKIE_PATH);
-
-		assert!(scopedExpiration.starts_with("webhome-crypto=; Max-Age=0;"));
-		assert!(scopedExpiration.contains("Path=/home;"));
-		assert!(scopedExpiration.contains("SameSite=Strict; Secure"));
-		assert!(rootExpiration.starts_with("webhome=; Max-Age=0;"));
-		assert!(rootExpiration.contains("Path=/;"));
 	}
 
 	#[test]
@@ -1729,17 +1514,9 @@ mod tests
 		let crypto = ClientCryptoContext {
 			userSalt: "raw-client-secret".to_string(),
 		};
-		let legacy = LegacyUserData {
-			lang: "FR".to_string(),
-			userSalt: Some("legacy-client-secret".to_string()),
-			generatedId: Some("legacy-account-id".to_string()),
-			updateVal: 4,
-		};
-		let debugOutput = format!("{:?} {:?}", crypto, legacy);
+		let debugOutput = format!("{:?}", crypto);
 
 		assert!(!debugOutput.contains("raw-client-secret"));
-		assert!(!debugOutput.contains("legacy-client-secret"));
-		assert!(!debugOutput.contains("legacy-account-id"));
 		assert!(debugOutput.contains("[REDACTED]"));
 	}
 }

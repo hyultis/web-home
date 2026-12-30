@@ -130,16 +130,6 @@ pub fn App(traceFrontLog: bool,allowRegistration: bool,llmAllowedOrigins: Vec<St
 					}
 					navigate("/home", Default::default());
 				}
-				else if let Some(window) = web_sys::window()
-				{
-					// Temporary migration path for the former /home crypto cookie.
-					// Once loaded there, ClientState moves it into localStorage and deletes it.
-					let location = window.location();
-					if (location.pathname().ok().as_deref() != Some("/home"))
-					{
-						let _ = location.set_href("/home");
-					}
-				}
 			}
 		});
 	});

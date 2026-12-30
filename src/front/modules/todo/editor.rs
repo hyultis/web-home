@@ -250,6 +250,13 @@ impl TodoEditorRuntime
 		self.history.update(|history| history.commit(document,caret));
 	}
 
+	fn history_caretGet(&self) -> Option<(TodoBlockId,usize)>
+	{
+		return self.history.with_untracked(|history| {
+			history.undo.last().map(|entry| (entry.after.caret.blockId,entry.after.caret.byteIndex))
+		});
+	}
+
 	fn history_restore(&self,redo: bool) -> Option<TodoEditorCaret>
 	{
 		let snapshot = self.history.try_update(|history| if (redo)
@@ -359,13 +366,14 @@ impl TodoEditorRuntime
 	{
 		let previousDocument = self.document.get_untracked();
 		let result = self.document.try_update(|document| {
+			let sourceOffset = document.block_sourceOffset_get(id,caretByte)?;
 			let (blockIds,structureChanged) = document.block_linesReplace(id,&rawText)?;
 			if (document.source_get().len()>MAX_LENGTH)
 			{
 				*document = previousDocument.clone();
 				return None;
 			}
-			let focus = document.blocks_sourceOffsetPosition(&blockIds,caretByte)?;
+			let focus = document.blocks_sourceOffsetPosition(&blockIds,sourceOffset)?;
 			return Some((focus,structureChanged));
 		}).flatten();
 		let Some(((focusId,focusByte),structureChanged)) = result else {
@@ -595,6 +603,8 @@ fn TodoEditor(
 	let inputRuntime = runtime.clone();
 	let compositionRuntime = runtime.clone();
 	let keyRuntime = runtime.clone();
+	let copyRuntime = runtime.clone();
+	let cutRuntime = runtime.clone();
 	let pasteRuntime = runtime.clone();
 	return view!{
 		<div class="module_todo_layout">
@@ -610,14 +620,22 @@ fn TodoEditor(
 				aria-labelledby={labelId}
 				aria-describedby={format!("{} {}",counterId,helpId)}
 				node_ref=editorRef
-				on:beforeinput=move |_| {
-					todoEditorHistory_begin(beforeInputRuntime.clone(),editorRef);
+				on:beforeinput=move |event| {
+					todoEditorBeforeInput_apply(beforeInputRuntime.clone(),editorRef,event.unchecked_ref::<InputEvent>());
 				}
 				on:input=move |event| {
-					let inputEvent = event.unchecked_ref::<InputEvent>();
+					// The task checkboxes also bubble their own plain `input` event.
+					let Some(inputEvent) = event.dyn_ref::<InputEvent>() else {return};
 					let shortcutSeparatorInserted = inputEvent.data()
 						.map(|data| data==" " || data=="\u{a0}")
 						.unwrap_or(false);
+					if (!inputEvent.is_composing() && matches!(inputEvent.input_type().as_str(),"insertParagraph" | "insertLineBreak"))
+					{
+						// Line breaks are applied by `beforeinput`: a native one only duplicates rows in the DOM.
+						inputRuntime.rebuild_apply();
+						todoEditorFocus_apply(&inputRuntime,inputRuntime.history_caretGet());
+						return;
+					}
 					todoEditorInput_apply(
 						inputRuntime.clone(),
 						editorRef,
@@ -630,6 +648,12 @@ fn TodoEditor(
 				}
 				on:keydown=move |event: KeyboardEvent| {
 					todoEditorKey_apply(keyRuntime.clone(),editorRef,event);
+				}
+				on:copy=move |event: ClipboardEvent| {
+					todoEditorCopy_apply(&copyRuntime,editorRef,&event);
+				}
+				on:cut=move |event: ClipboardEvent| {
+					todoEditorCut_apply(cutRuntime.clone(),editorRef,event);
 				}
 				on:paste=move |event: ClipboardEvent| {
 					todoEditorPaste_apply(pasteRuntime.clone(),editorRef,event);
@@ -774,8 +798,14 @@ fn todoEditorInput_apply(
 )
 {
 	let Some(editor) = todoEditorElement_get(editorRef) else {return};
-	let Some(selection) = todoEditorSelection_get(&editor) else {return};
-	let Some((blockId,textElement,_,byteEnd)) = selection.single_get() else {return};
+	let Some((blockId,textElement,_,byteEnd)) = todoEditorSelection_get(&editor).and_then(|selection| selection.single_get())
+	else
+	{
+		// The browser edited something else than one block: the document stays the reference.
+		runtime.history_cancel();
+		runtime.rebuild_apply();
+		return;
+	};
 	let rawText = todoEditorText_get(&textElement);
 	let result = runtime.block_textInput(blockId,rawText,byteEnd,isComposing,shortcutSeparatorInserted);
 	if (result.focus.is_none() && todoEditorText_get(&textElement)!=result.text)
@@ -789,11 +819,75 @@ fn todoEditorInput_apply(
 	}
 }
 
-fn todoEditorHistory_begin(runtime: TodoEditorRuntime,editorRef: NodeRef<Div>)
+/// Applies to the document every edit that the browser would do across the block structure:
+/// line breaks, multi-line insertions and any edit of a selection covering several blocks.
+fn todoEditorBeforeInput_apply(runtime: TodoEditorRuntime,editorRef: NodeRef<Div>,event: &InputEvent)
 {
+	let inputType = event.input_type();
+	if (matches!(inputType.as_str(),"historyUndo" | "historyRedo"))
+	{
+		event.prevent_default();
+		todoEditorHistory_restore(&runtime,inputType=="historyRedo");
+		return;
+	}
 	let Some(editor) = todoEditorElement_get(editorRef) else {return};
-	let Some(selection) = todoEditorSelection_get(&editor) else {return};
-	runtime.history_begin(selection.caret_get());
+	let Some(selection) = todoEditorSelection_get(&editor) else {
+		event.prevent_default();
+		return;
+	};
+	if (event.is_composing())
+	{
+		runtime.history_begin(selection.caret_get());
+		return;
+	}
+
+	let crossBlock = selection.single_get().is_none();
+	let replacement = match inputType.as_str() {
+		"insertParagraph" | "insertLineBreak" => Some("\n".to_string()),
+		"insertText" | "insertReplacementText" => event.data()
+			.map(|data| data.replace("\r\n","\n").replace('\r',"\n"))
+			.filter(|data| crossBlock || data.contains('\n')),
+		inputType if crossBlock && inputType.starts_with("delete") => Some(String::new()),
+		_ => None,
+	};
+	let Some(replacement) = replacement else {
+		runtime.history_begin(selection.caret_get());
+		return;
+	};
+
+	event.prevent_default();
+	let focus = match selection.single_get() {
+		Some((blockId,_,byteStart,byteEnd)) if replacement=="\n" => runtime.block_enter(blockId,byteStart,byteEnd),
+		_ => todoEditorSelection_replace(&runtime,&selection,&replacement),
+	};
+	todoEditorFocus_apply(&runtime,focus);
+}
+
+fn todoEditorSelection_replace(
+	runtime: &TodoEditorRuntime,
+	selection: &TodoEditorSelection,
+	replacement: &str,
+) -> Option<(TodoBlockId,usize)>
+{
+	return runtime.block_rangeReplace(
+		selection.anchorBlockId,
+		selection.anchorByte,
+		selection.focusBlockId,
+		selection.focusByte,
+		replacement,
+	);
+}
+
+fn todoEditorFocus_apply(runtime: &TodoEditorRuntime,focus: Option<(TodoBlockId,usize)>)
+{
+	let Some((focusId,byteIndex)) = focus else {return};
+	todoEditorText_focusSchedule(runtime.editorId_get(),runtime.blockTextId_get(focusId),byteIndex);
+}
+
+fn todoEditorHistory_restore(runtime: &TodoEditorRuntime,redo: bool)
+{
+	let focus = runtime.history_restore(redo).map(|caret| (caret.blockId,caret.byteIndex));
+	todoEditorFocus_apply(runtime,focus);
 }
 
 fn todoEditorKey_apply(runtime: TodoEditorRuntime,editorRef: NodeRef<Div>,event: KeyboardEvent)
@@ -809,23 +903,15 @@ fn todoEditorKey_apply(runtime: TodoEditorRuntime,editorRef: NodeRef<Div>,event:
 	if (undo || redo)
 	{
 		event.prevent_default();
-		if let Some(caret) = runtime.history_restore(redo)
-		{
-			todoEditorText_focusSchedule(
-				runtime.editorId_get(),runtime.blockTextId_get(caret.blockId),caret.byteIndex,
-			);
-		}
+		todoEditorHistory_restore(&runtime,redo);
 		return;
 	}
 	let Some(editor) = todoEditorElement_get(editorRef) else {return};
 	let Some(selection) = todoEditorSelection_get(&editor) else {return};
-	if let Some(focus) = todoEditorCrossBlockKey_apply(&runtime,&selection,&event)
+	if (selection.single_get().is_none() && matches!(event.key().as_str(),"Dead" | "Process"))
 	{
-		event.prevent_default();
-		if let Some((focusId,byteIndex)) = focus
-		{
-			todoEditorText_focusSchedule(runtime.editorId_get(),runtime.blockTextId_get(focusId),byteIndex);
-		}
+		// A composition cannot be cancelled once started: the selected blocks are removed before it.
+		todoEditorFocus_apply(&runtime,todoEditorSelection_replace(&runtime,&selection,""));
 		return;
 	}
 	let Some((blockId,textElement,byteStart,byteEnd)) = selection.single_get() else {return};
@@ -834,14 +920,6 @@ fn todoEditorKey_apply(runtime: TodoEditorRuntime,editorRef: NodeRef<Div>,event:
 	{
 		event.prevent_default();
 		todoEditorText_focusSchedule(runtime.editorId_get(),runtime.blockTextId_get(blockId),0);
-		return;
-	}
-
-	if (event.key()=="Enter")
-	{
-		let Some((focusId,byteIndex)) = runtime.block_enter(blockId,byteStart,byteEnd) else {return};
-		event.prevent_default();
-		todoEditorText_focusSchedule(runtime.editorId_get(),runtime.blockTextId_get(focusId),byteIndex);
 		return;
 	}
 
@@ -855,30 +933,27 @@ fn todoEditorKey_apply(runtime: TodoEditorRuntime,editorRef: NodeRef<Div>,event:
 	todoEditorText_focusSchedule(runtime.editorId_get(),runtime.blockTextId_get(focusId),byteIndex);
 }
 
-fn todoEditorCrossBlockKey_apply(
+/// The rendered rows do not carry their markers: the clipboard receives the document source instead.
+fn todoEditorCopy_apply(
 	runtime: &TodoEditorRuntime,
-	selection: &TodoEditorSelection,
-	event: &KeyboardEvent,
-) -> Option<Option<(TodoBlockId,usize)>>
+	editorRef: NodeRef<Div>,
+	event: &ClipboardEvent,
+) -> Option<TodoEditorSelection>
 {
-	if (selection.anchorBlockId==selection.focusBlockId)
-	{
-		return None;
-	}
-	let key = event.key();
-	let replacement = match key.as_str() {
-		"Backspace" | "Delete" => "",
-		"Enter" => "\n",
-		key if key.chars().count()==1 && !event.ctrl_key() && !event.meta_key() && !event.alt_key() => key,
-		_ => return None,
-	};
-	return Some(runtime.block_rangeReplace(
-		selection.anchorBlockId,
-		selection.anchorByte,
-		selection.focusBlockId,
-		selection.focusByte,
-		replacement,
-	));
+	let editor = todoEditorElement_get(editorRef)?;
+	let selection = todoEditorSelection_get(&editor)?;
+	let source = runtime.document.with_untracked(|document| document.range_sourceGet(
+		selection.anchorBlockId,selection.anchorByte,selection.focusBlockId,selection.focusByte,
+	)).filter(|source| !source.is_empty())?;
+	event.clipboard_data()?.set_data("text/plain",&source).ok()?;
+	event.prevent_default();
+	return Some(selection);
+}
+
+fn todoEditorCut_apply(runtime: TodoEditorRuntime,editorRef: NodeRef<Div>,event: ClipboardEvent)
+{
+	let Some(selection) = todoEditorCopy_apply(&runtime,editorRef,&event) else {return};
+	todoEditorFocus_apply(&runtime,todoEditorSelection_replace(&runtime,&selection,""));
 }
 
 fn todoEditorPaste_apply(runtime: TodoEditorRuntime,editorRef: NodeRef<Div>,event: ClipboardEvent)
@@ -889,14 +964,7 @@ fn todoEditorPaste_apply(runtime: TodoEditorRuntime,editorRef: NodeRef<Div>,even
 	let Some(editor) = todoEditorElement_get(editorRef) else {return};
 	let Some(selection) = todoEditorSelection_get(&editor) else {return};
 	event.prevent_default();
-	let Some((focusId,byteIndex)) = runtime.block_rangeReplace(
-		selection.anchorBlockId,
-		selection.anchorByte,
-		selection.focusBlockId,
-		selection.focusByte,
-		&replacement,
-	) else {return};
-	todoEditorText_focusSchedule(runtime.editorId_get(),runtime.blockTextId_get(focusId),byteIndex);
+	todoEditorFocus_apply(&runtime,todoEditorSelection_replace(&runtime,&selection,&replacement));
 }
 
 fn text_truncate(mut text: String,maxBytes: usize) -> String
@@ -930,16 +998,12 @@ fn todoEditorElement_get(_: NodeRef<Div>) -> Option<HtmlElement>
 fn todoEditorSelection_get(editor: &HtmlElement) -> Option<TodoEditorSelection>
 {
 	let selection = web_sys::window()?.get_selection().ok()??;
-	let anchorNode = selection.anchor_node()?;
-	let focusNode = selection.focus_node()?;
-	let (anchorElement,anchorBlockId) = todoEditorTextElement_get(editor,&anchorNode)?;
-	let (focusElement,focusBlockId) = todoEditorTextElement_get(editor,&focusNode)?;
-	let anchorText = todoEditorText_get(&anchorElement);
-	let focusText = todoEditorText_get(&focusElement);
-	let anchorUtf16 = todoEditorNodeUtf16Offset_get(&anchorElement,&anchorNode,selection.anchor_offset() as usize)?;
-	let focusUtf16 = todoEditorNodeUtf16Offset_get(&focusElement,&focusNode,selection.focus_offset() as usize)?;
-	let anchor = todoEditorUtf16Offset_toByte(&anchorText,anchorUtf16)?;
-	let focus = todoEditorUtf16Offset_toByte(&focusText,focusUtf16)?;
+	let (anchorElement,anchorBlockId,anchor) = todoEditorPosition_get(
+		editor,&selection.anchor_node()?,selection.anchor_offset() as usize,
+	)?;
+	let (focusElement,focusBlockId,focus) = todoEditorPosition_get(
+		editor,&selection.focus_node()?,selection.focus_offset() as usize,
+	)?;
 	return Some(TodoEditorSelection {
 		anchorBlockId,
 		anchorElement,
@@ -954,6 +1018,42 @@ fn todoEditorSelection_get(editor: &HtmlElement) -> Option<TodoEditorSelection>
 fn todoEditorSelection_get(_: &HtmlElement) -> Option<TodoEditorSelection>
 {
 	return None;
+}
+
+/// Browsers may also put a selection boundary on the editor or on a gutter, outside of any text.
+#[cfg(feature="hydrate")]
+fn todoEditorPosition_get(editor: &HtmlElement,node: &Node,offset: usize) -> Option<(HtmlElement,TodoBlockId,usize)>
+{
+	if let Some((textElement,blockId)) = todoEditorTextElement_get(editor,node)
+	{
+		let text = todoEditorText_get(&textElement);
+		let utf16Offset = todoEditorNodeUtf16Offset_get(&textElement,node,offset)?;
+		return Some((textElement,blockId,todoEditorUtf16Offset_toByte(&text,utf16Offset)?));
+	}
+
+	let editorNode: &Node = editor.unchecked_ref();
+	if (!editorNode.contains(Some(node)))
+	{
+		return None;
+	}
+	let mut position = None;
+	let children = editorNode.child_nodes();
+	for index in 0..children.length()
+	{
+		let Some(child) = children.item(index) else {continue};
+		let Some(blockElement) = child.dyn_ref::<web_sys::Element>() else {continue};
+		let Some(blockId) = blockElement.get_attribute("data-todo-block-id").and_then(|id| TodoBlockId::value_parse(&id)) else {continue};
+		let Ok(Some(textElement)) = blockElement.query_selector(".module_todo_block_text") else {continue};
+		let Ok(textElement) = textElement.dyn_into::<HtmlElement>() else {continue};
+		let isTarget = if (node==editorNode) {index as usize>=offset} else {child.contains(Some(node))};
+		if (isTarget)
+		{
+			return Some((textElement,blockId,0));
+		}
+		let textLength = todoEditorText_get(&textElement).len();
+		position = Some((textElement,blockId,textLength));
+	}
+	return position;
 }
 
 #[cfg(feature="hydrate")]
@@ -1059,7 +1159,10 @@ fn todoEditorUtf16Offset_toByte(text: &str,offset: usize) -> Option<usize>
 #[cfg(feature="hydrate")]
 fn todoEditorText_focusSchedule(editorId: String,elementId: String,byteIndex: usize)
 {
-	leptos::leptos_dom::helpers::request_animation_frame(move || {
+	// The caret must be back before the next keyboard event: waiting for a frame would let
+	// fast typing land in the wrong block.
+	leptos::task::spawn_local(async move {
+		leptos::task::tick().await;
 		let Some(document) = web_sys::window().and_then(|window| window.document()) else {return};
 		let Some(editorElement) = document.get_element_by_id(&editorId) else {return};
 		let Ok(editorHtmlElement) = editorElement.dyn_into::<HtmlElement>() else {return};
@@ -1091,7 +1194,8 @@ fn todoEditorText_focusSchedule(_: String,_: String,_: usize)
 #[cfg(feature="hydrate")]
 fn todoEditorCheckbox_focusSchedule(elementId: String)
 {
-	leptos::leptos_dom::helpers::request_animation_frame(move || {
+	leptos::task::spawn_local(async move {
+		leptos::task::tick().await;
 		let Some(document) = web_sys::window().and_then(|window| window.document()) else {return};
 		let Some(element) = document.get_element_by_id(&elementId) else {return};
 		let Ok(htmlElement) = element.dyn_into::<HtmlElement>() else {return};

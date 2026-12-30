@@ -5,13 +5,12 @@ use gloo_timers::callback::Timeout;
 use leptoaster::{expect_toaster, ToasterContext};
 use leptos::children::ViewFn;
 use leptos::prelude::{use_context, AriaAttributes, CollectView, GlobalAttributes, StyleAttribute, Write,event_target_checked};
-use leptos::prelude::{ClassAttribute, ElementChild, GetUntracked, Update, WithUntracked};
+use leptos::prelude::{ClassAttribute, Effect, ElementChild, GetUntracked, Track, Update, WithUntracked};
 use leptos::prelude::{AnyView, ArcRwSignal, Get, IntoAny, OnAttribute, PropAttribute, RwSignal, Set};
 use leptos::{component, view, IntoView};
 use leptos_use::{use_event_listener, use_window};
 use serde::{Deserialize, Serialize};
 use time::UtcDateTime;
-#[cfg(feature="hydrate")]
 use wasm_bindgen::JsCast;
 use crate::api::modules::components::{ModuleContent, ModuleID};
 use crate::api::proxys::imap::{API_proxys_imap_getMailAiContent, API_proxys_imap_getMailContent, API_proxys_imap_listbox, API_proxys_imap_setMailSee, API_proxys_imap_sync};
@@ -329,6 +328,16 @@ impl MailOverlayState
 	{
 		return MailOverlayPlacement::from_event_target(target)
 			.map(|placement| Self {mail,aiHandled,placement});
+	}
+
+	/// Only a keyboard focus opens the overlay: closing a mail gives the focus back to its row.
+	fn from_focus_target(mail: ImapMail,aiHandled: bool,target: Option<web_sys::EventTarget>) -> Option<Self>
+	{
+		let isKeyboardFocus = target.as_ref()
+			.and_then(|target| target.dyn_ref::<web_sys::Element>())
+			.and_then(|element| element.matches(":focus-visible").ok())
+			.unwrap_or(false);
+		return isKeyboardFocus.then(|| Self::from_event_target(mail,aiHandled,target)).flatten();
 	}
 }
 
@@ -1828,6 +1837,16 @@ fn MailContentDraw(config: ArcRwSignal<MailConfig>,
 		overlayFocusedResize.set(None);
 	});
 
+	// Redrawn rows disappear without `mouseleave` or `blur`: an overlay must not outlive its row.
+	let overlayConfig = config.clone();
+	let overlayMails = mailsClientCache.clone();
+	Effect::new(move || {
+		overlayConfig.track();
+		overlayMails.track();
+		mailOverlayHovered.set(None);
+		mailOverlayFocused.set(None);
+	});
+
 	let mailConfigView = config.clone();
 	let configUpdateView = update.clone();
 	let toasterInner = toaster.clone();
@@ -1918,9 +1937,13 @@ fn MailContentDraw(config: ArcRwSignal<MailConfig>,
 								<button
 									type="button"
 								class="module_mail_subject_button"
-								on:focus={move |event| mailOverlayFocused.set(MailOverlayState::from_event_target(mailOverlayFocus.clone(),mailAiHandled,event.current_target()))}
+								on:focus={move |event| mailOverlayFocused.set(MailOverlayState::from_focus_target(mailOverlayFocus.clone(),mailAiHandled,event.current_target()))}
 								on:blur={move |_| mailOverlayFocused.set(None)}
-								on:click={move |_| viewContentFn.clone()(mailKeyView.clone(),mailView.clone())}
+								on:click={move |_| {
+									mailOverlayHovered.set(None);
+									mailOverlayFocused.set(None);
+									viewContentFn.clone()(mailKeyView.clone(),mailView.clone());
+								}}
 								>
 									{
 										if let Some(subject) = mailSubject
@@ -1940,7 +1963,7 @@ fn MailContentDraw(config: ArcRwSignal<MailConfig>,
 									<span
 										class="module_mail_ai_handled"
 										tabindex="0"
-										on:focus={move |event| mailOverlayFocused.set(MailOverlayState::from_event_target(mailOverlayAiFocus.clone(),true,event.current_target()))}
+										on:focus={move |event| mailOverlayFocused.set(MailOverlayState::from_focus_target(mailOverlayAiFocus.clone(),true,event.current_target()))}
 										on:blur={move |_| mailOverlayFocused.set(None)}
 									>
 										<i class="iconoir-doc-magnifying-glass" aria-hidden="true"></i>

@@ -61,7 +61,6 @@ const CALENDAR_AI_MOMENT_FORMAT: &str = "Use YYYY-MM-DD when all_day is true, or
 enum CalendarLoadState
 {
 	Idle,
-	Loading,
 	Ready,
 	ConfigurationRequired,
 	Error(CalDavError),
@@ -73,19 +72,21 @@ struct CalendarRuntime
 	anchor: Option<Date>,
 	period: Option<CalendarPeriod>,
 	events: Vec<CalendarEvent>,
+	/// Outcome of the last completed refresh; it stays displayed while the next one is running.
 	loadState: CalendarLoadState,
+	refreshing: bool,
+	loadedPeriod: Option<CalendarPeriod>,
 	partialFailures: usize,
 	rejectedEvents: usize,
 	rejectedSamples: Vec<CalendarRejectedEvent>,
 	holidays: BTreeMap<Date,Vec<String>>,
+	#[cfg_attr(not(any(feature = "hydrate",test)),allow(dead_code))]
 	holidayCountry: Option<String>,
 	holidayLoading: bool,
 	holidayError: Option<CalendarHolidayError>,
-	stale: bool,
 	discoveredCollections: Vec<CalendarCollection>,
 	discoveryLoading: bool,
 	discoveryError: Option<CalDavError>,
-	#[cfg(feature = "hydrate")]
 	refreshGeneration: u64,
 }
 
@@ -98,6 +99,8 @@ impl Default for CalendarRuntime
 			period: None,
 			events: Vec::new(),
 			loadState: CalendarLoadState::Idle,
+			refreshing: false,
+			loadedPeriod: None,
 			partialFailures: 0,
 			rejectedEvents: 0,
 			rejectedSamples: Vec::new(),
@@ -105,11 +108,9 @@ impl Default for CalendarRuntime
 			holidayCountry: None,
 			holidayLoading: false,
 			holidayError: None,
-			stale: false,
 			discoveredCollections: Vec::new(),
 			discoveryLoading: false,
 			discoveryError: None,
-			#[cfg(feature = "hydrate")]
 			refreshGeneration: 0,
 		}
 	}
@@ -117,30 +118,50 @@ impl Default for CalendarRuntime
 
 impl CalendarRuntime
 {
+	/// The grid only shows the events of its own days: what is already loaded can stay until the next result.
 	fn period_set(&mut self, anchor: Date, viewMode: CalendarViewMode) -> bool
 	{
 		let period = CalendarPeriod::from_anchor(anchor,viewMode);
-		if (self.period != Some(period))
-		{
-			self.anchor = Some(anchor);
-			self.period = Some(period);
-			self.events.clear();
-			self.loadState = CalendarLoadState::Idle;
-			self.partialFailures = 0;
-			self.rejectedEvents = 0;
-			self.rejectedSamples.clear();
-			self.holidays.clear();
-			self.holidayCountry = None;
-			self.holidayLoading = false;
-			self.holidayError = None;
-			self.stale = false;
-			return true;
-		}
+		let changed = self.period != Some(period);
 		self.anchor = Some(anchor);
-		return false;
+		self.period = Some(period);
+		return changed;
 	}
 
-	#[cfg(feature = "hydrate")]
+	fn config_apply(&mut self, previous: &CalendarConfig, config: &CalendarConfig)
+	{
+		if (previous.serverUrl != config.serverUrl
+			|| previous.username != config.username
+			|| previous.collections != config.collections
+			|| previous.holidayCountry != config.holidayCountry)
+		{
+			*self = Self {
+				anchor: self.anchor,
+				period: self.period,
+				refreshGeneration: self.refreshGeneration.wrapping_add(1),
+				..Default::default()
+			};
+		}
+		if let Some(anchor) = self.anchor
+		{
+			self.period_set(anchor,config.viewMode);
+		}
+	}
+
+	/// Previously loaded events are displayed although the last refresh of this period failed.
+	fn isStale(&self) -> bool
+	{
+		return matches!(self.loadState,CalendarLoadState::Error(_))
+			&& self.loadedPeriod.is_some()
+			&& self.loadedPeriod == self.period;
+	}
+
+	fn isLoading(&self) -> bool
+	{
+		return self.refreshing || self.holidayLoading;
+	}
+
+	#[cfg(any(feature = "hydrate",test))]
 	fn refresh_start(
 		&mut self,
 		anchor: Date,
@@ -152,45 +173,45 @@ impl CalendarRuntime
 		self.refreshGeneration = self.refreshGeneration.wrapping_add(1);
 		self.anchor = Some(anchor);
 		self.period = Some(period);
-		self.stale = !self.events.is_empty();
-		self.loadState = CalendarLoadState::Loading;
-		self.partialFailures = 0;
-		self.rejectedEvents = 0;
-		self.rejectedSamples.clear();
+		self.refreshing = true;
 		if (self.holidayCountry != holidayCountry)
 		{
 			self.holidays.clear();
+			self.holidayError = None;
 		}
 		self.holidayCountry = holidayCountry.clone();
 		self.holidayLoading = holidayCountry.is_some();
-		self.holidayError = (holidayConfigured && holidayCountry.is_none())
-			.then_some(CalendarHolidayError::InvalidCountry);
+		if (holidayCountry.is_none())
+		{
+			self.holidayError = holidayConfigured.then_some(CalendarHolidayError::InvalidCountry);
+		}
 		return self.refreshGeneration;
 	}
 
 	#[cfg(feature = "hydrate")]
 	fn refresh_configurationRequired(&mut self)
 	{
-		self.refreshGeneration = self.refreshGeneration.wrapping_add(1);
-		self.events.clear();
-		self.loadState = CalendarLoadState::ConfigurationRequired;
-		self.partialFailures = 0;
-		self.rejectedEvents = 0;
-		self.rejectedSamples.clear();
-		self.holidays.clear();
-		self.holidayCountry = None;
-		self.holidayLoading = false;
-		self.holidayError = None;
-		self.stale = false;
+		*self = Self {
+			anchor: self.anchor,
+			period: self.period,
+			loadState: CalendarLoadState::ConfigurationRequired,
+			discoveredCollections: std::mem::take(&mut self.discoveredCollections),
+			discoveryLoading: self.discoveryLoading,
+			discoveryError: self.discoveryError,
+			refreshGeneration: self.refreshGeneration.wrapping_add(1),
+			..Default::default()
+		};
 	}
 
-	#[cfg(feature = "hydrate")]
+	/// `failures` holds the collections that could not be read: their previous events are kept.
+	#[cfg(any(feature = "hydrate",test))]
 	fn refresh_finish(
 		&mut self,
 		generation: u64,
+		period: CalendarPeriod,
 		mut events: Vec<CalendarEvent>,
 		succeededCollections: usize,
-		failures: Vec<CalDavError>,
+		failures: Vec<(String,CalDavError)>,
 		rejectedEvents: usize,
 		rejectedSamples: Vec<CalendarRejectedEvent>,
 	)
@@ -199,20 +220,21 @@ impl CalendarRuntime
 		{
 			return;
 		}
-		if (succeededCollections > 0)
-		{
-			CalendarEvent::sort_deterministically(&mut events);
-			self.events = events;
-			self.loadState = CalendarLoadState::Ready;
-			self.stale = false;
-		}
-		else
+		self.refreshing = false;
+		if (succeededCollections == 0)
 		{
 			self.loadState = CalendarLoadState::Error(
-				failures.first().copied().unwrap_or(CalDavError::InvalidResponse),
+				failures.first().map(|(_,error)| *error).unwrap_or(CalDavError::InvalidResponse),
 			);
-			self.stale = !self.events.is_empty();
+			self.partialFailures = 0;
+			return;
 		}
+		events.extend(std::mem::take(&mut self.events).into_iter()
+			.filter(|event| failures.iter().any(|(collectionHref,_)| *collectionHref == event.identity.collectionHref)));
+		CalendarEvent::sort_deterministically(&mut events);
+		self.events = events;
+		self.loadState = CalendarLoadState::Ready;
+		self.loadedPeriod = Some(period);
 		self.partialFailures = failures.len();
 		self.rejectedEvents = rejectedEvents;
 		self.rejectedSamples = rejectedSamples;
@@ -650,7 +672,7 @@ impl Backable for Calendar
 					Err(error) =>
 					{
 						runtime.update(|runtime| runtime.refresh_finish(
-							generation,Vec::new(),0,vec![error],0,Vec::new(),
+							generation,period,Vec::new(),0,vec![(String::new(),error)],0,Vec::new(),
 						));
 						if let Some(country) = holidayCountry
 						{
@@ -685,7 +707,7 @@ impl Backable for Calendar
 							rejectedSamples.extend(parsed.rejectedSamples.into_iter().take(remainingSamples));
 							events.extend(parsed.events);
 						},
-						Err(error) => failures.push(error),
+						Err(error) => failures.push((collection.href.clone(),error)),
 					}
 				}
 				if (!moduleActions.lifecycle_isActive())
@@ -693,7 +715,7 @@ impl Backable for Calendar
 					return;
 				}
 				runtime.update(|runtime| runtime.refresh_finish(
-					generation,events,succeededCollections,failures,rejectedEvents,rejectedSamples,
+					generation,period,events,succeededCollections,failures,rejectedEvents,rejectedSamples,
 				));
 				if let Some(country) = holidayCountry
 				{
@@ -726,8 +748,9 @@ impl Backable for Calendar
 		{
 			return;
 		};
+		let previousConfig = self.config.get_untracked();
+		self.runtime.update(|runtime| runtime.config_apply(&previousConfig,&config));
 		self.config.update(|current| *current = config);
-		self.runtime.update(|runtime| *runtime = CalendarRuntime::default());
 		self._update.update(|cache| cache.update_from(import.timestamp));
 		self._sended.update(|cache| cache.update_from(import.timestamp));
 	}
@@ -809,6 +832,103 @@ mod tests
 			},
 			..Default::default()
 		};
+	}
+
+	fn event_get(collectionHref: &str,uid: &str) -> CalendarEvent
+	{
+		let start = domain::CalendarMoment::AllDay(Date::from_calendar_date(2026,Month::August,12).unwrap());
+		return CalendarEvent {
+			identity: domain::CalendarEventIdentity {
+				collectionHref: collectionHref.to_string(),
+				resourceHref: format!("{collectionHref}/{uid}.ics"),
+				uid: uid.to_string(),
+				occurrenceId: None,
+			},
+			collectionName: String::new(),
+			collectionColor: None,
+			title: uid.to_string(),
+			description: String::new(),
+			location: String::new(),
+			start: start.clone(),
+			end: start,
+			occurrence: None,
+			recurrent: false,
+			etag: None,
+		};
+	}
+
+	fn runtimeLoaded_get() -> (CalendarRuntime,Date,CalendarPeriod)
+	{
+		let anchor = Date::from_calendar_date(2026,Month::August,10).unwrap();
+		let mut runtime = CalendarRuntime::default();
+		assert!(runtime.period_set(anchor,CalendarViewMode::Month));
+		let period = runtime.period.unwrap();
+		let generation = runtime.refresh_start(anchor,period,None,false);
+		runtime.refresh_finish(
+			generation,period,vec![event_get("a","a1"),event_get("b","b1")],2,Vec::new(),1,Vec::new(),
+		);
+		return (runtime,anchor,period);
+	}
+
+	#[test]
+	fn runningRefresh_keepsTheDisplayedResultWithoutWarning()
+	{
+		let (mut runtime,anchor,period) = runtimeLoaded_get();
+		runtime.refresh_start(anchor,period,None,false);
+
+		assert!(runtime.isLoading());
+		assert_eq!(runtime.events.len(),2);
+		assert_eq!(runtime.loadState,CalendarLoadState::Ready);
+		assert_eq!(runtime.rejectedEvents,1);
+		assert!(!runtime.isStale());
+	}
+
+	#[test]
+	fn failedRefresh_keepsEventsAndWarnsUntilTheNextResult()
+	{
+		let (mut runtime,anchor,period) = runtimeLoaded_get();
+		let generation = runtime.refresh_start(anchor,period,None,false);
+		runtime.refresh_finish(generation,period,Vec::new(),0,vec![("a".to_string(),CalDavError::Transport)],0,Vec::new());
+
+		assert!(!runtime.isLoading());
+		assert!(runtime.isStale());
+		assert_eq!(runtime.events.len(),2);
+		let generation = runtime.refresh_start(anchor,period,None,false);
+		assert!(runtime.isStale());
+		runtime.refresh_finish(generation,period,Vec::new(),2,Vec::new(),0,Vec::new());
+		assert!(!runtime.isStale());
+		assert!(runtime.events.is_empty());
+	}
+
+	#[test]
+	fn partialRefresh_keepsTheEventsOfTheFailedCollectionOnly()
+	{
+		let (mut runtime,anchor,period) = runtimeLoaded_get();
+		let generation = runtime.refresh_start(anchor,period,None,false);
+		runtime.refresh_finish(
+			generation,period,vec![event_get("a","a2")],1,vec![("b".to_string(),CalDavError::Transport)],0,Vec::new(),
+		);
+
+		let mut uids = runtime.events.iter().map(|event| event.identity.uid.as_str()).collect::<Vec<_>>();
+		uids.sort();
+		assert_eq!(uids,["a2","b1"]);
+		assert_eq!(runtime.partialFailures,1);
+	}
+
+	#[test]
+	fn importedConfig_dropsEventsOnlyWhenTheSourceChanges()
+	{
+		let (mut runtime,_,period) = runtimeLoaded_get();
+		let previous = config_get();
+		let mut config = previous.clone();
+		config.title = "Renamed".to_string();
+		runtime.config_apply(&previous,&config);
+		assert_eq!(runtime.events.len(),2);
+
+		config.collections.clear();
+		runtime.config_apply(&previous,&config);
+		assert!(runtime.events.is_empty());
+		assert_eq!(runtime.period,Some(period));
 	}
 
 	fn textValue_get(id: &str,value: &str) -> AiNamedValue

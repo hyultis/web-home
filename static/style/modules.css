@@ -1269,6 +1269,28 @@
 	color: var(--color-text);
 }
 
+.module_calendar_refreshing > i
+{
+	animation: module_calendar_refresh 1s linear infinite;
+}
+
+@keyframes module_calendar_refresh
+{
+	to
+	{
+		transform: rotate(360deg);
+	}
+}
+
+@media (prefers-reduced-motion: reduce)
+{
+	.module_calendar_refreshing > i
+	{
+		animation: none;
+		opacity: 0.4;
+	}
+}
+
 .module_calendar_toolbar
 {
 	display: grid;

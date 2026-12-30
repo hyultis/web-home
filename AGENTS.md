@@ -18,7 +18,7 @@ Evite le code isole, les abstractions decoratives, les refactos hors perimetre e
 
 ## Workflow local prive
 
-Si `ia_workflows/README.md` existe dans l'environnement local, lis-le avant toute session utile puis applique son ordre de lecture et ses regles. Ce dossier local contient le workflow detaille utilise par le mainteneur et n'est volontairement pas versionne dans le depot public.
+Si `ia_workflows/agents.md` existe dans l'environnement local, lis-le avant toute session utile puis applique son ordre de lecture et ses regles. Ce dossier local contient le workflow detaille utilise par le mainteneur et n'est volontairement pas versionne dans le depot public.
 
 Si ce dossier n'est pas disponible dans un clone public, ne tente pas d'en deviner le contenu. Appuie-toi sur ce fichier, sur la documentation versionnee et sur l'architecture reelle du projet.
 

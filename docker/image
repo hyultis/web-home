@@ -4,7 +4,7 @@ FROM rust:1.97.0-slim-bookworm AS builder
 ENV BUILDNAME="web-home" \
 	LEPTOS_SASS_VERSION="1.86.0" \
 	LEPTOS_WASM_OPT_VERSION="version_123" \
-	LEPTOS_WASM_BINDGEN_VERSION="0.2.112"
+	LEPTOS_WASM_BINDGEN_VERSION="0.2.130"
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \

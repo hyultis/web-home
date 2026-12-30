@@ -47,8 +47,11 @@ impl ImapLimits
 	const MAIL_AI_PART_MAXIMUM_BYTES: usize = 128 * 1024;
 	const MAIL_AI_STRUCTURE_PART_MAXIMUM: usize = 128;
 	const MAIL_AI_STRUCTURE_DEPTH_MAXIMUM: usize = 16;
-	/// RFC 2046 stops at 70 characters.
-	const MAIL_BOUNDARY_MAXIMUM_BYTES: usize = 128;
+	/// RFC 2046.
+	const MAIL_BOUNDARY_MAXIMUM_BYTES: usize = 70;
+	/// Searched by all the multiparts of a mail together: 22 times the largest mail. It takes up to
+	/// 14 ms per MiB with boundaries and contents only made of dashes.
+	const MAIL_BOUNDARY_SEARCH_MAXIMUM_BYTES: usize = 352 * 1024 * 1024;
 	const MAIL_CONTENT_TYPE_MAXIMUM: usize = 256;
 	/// Lines starting with `--`: signatures, patches, SQL comments and PGP blocks also have some.
 	const MAIL_DELIMITER_MAXIMUM: usize = 32 * 1024;
@@ -1133,13 +1136,17 @@ impl ImapMailParser
 	/// `parse_mail` recurses into nested multiparts without any limit, up to a stack overflow that
 	/// stops the whole server. Each level needs its own `Content-Type` header, always at the start
 	/// of a line, so their number bounds the depth. In the same way each part starts after its own
-	/// line beginning with `--`, and the boundary length bounds the cost of searching these lines.
+	/// line beginning with `--`.
+	///
+	/// Each multipart searches its boundary at most once in everything after its own header, so
+	/// nested ones search the same content again: the total is bounded, whatever their number.
 	fn mail_parse(raw: &[u8]) -> Result<ParsedMail<'_>, ImapError>
 	{
 		const HEADER_NAME: &[u8] = b"content-type:";
 
 		let mut contentTypes = 0usize;
 		let mut delimiters = 0usize;
+		let mut searchedBytes = 0usize;
 		let mut lineStart = 0usize;
 		for line in raw.split(|byte| *byte == b'\n')
 		{
@@ -1150,9 +1157,14 @@ impl ImapMailParser
 			else if (line.get(..HEADER_NAME.len()).is_some_and(|name| name.eq_ignore_ascii_case(HEADER_NAME)))
 			{
 				contentTypes += 1;
-				Self::contentType_validate(&raw[lineStart..])?;
+				if (Self::contentType_isSearched(&raw[lineStart..])?)
+				{
+					searchedBytes = searchedBytes.saturating_add(raw.len() - lineStart);
+				}
 			}
-			if (contentTypes > ImapLimits::MAIL_CONTENT_TYPE_MAXIMUM || delimiters > ImapLimits::MAIL_DELIMITER_MAXIMUM)
+			if (contentTypes > ImapLimits::MAIL_CONTENT_TYPE_MAXIMUM
+				|| delimiters > ImapLimits::MAIL_DELIMITER_MAXIMUM
+				|| searchedBytes > ImapLimits::MAIL_BOUNDARY_SEARCH_MAXIMUM_BYTES)
 			{
 				return Err(ImapError::RESOURCE_LIMIT);
 			}
@@ -1197,9 +1209,9 @@ impl ImapMailParser
 		return &fetched[..end];
 	}
 
-	/// Reads the header with `mailparse` itself: folded lines, encoded words and split parameters
-	/// (`boundary*0=`) then give the boundary it will really search.
-	fn contentType_validate(raw: &[u8]) -> Result<(), ImapError>
+	/// Whether `parse_mail` would search a boundary after this header. Read with `mailparse` itself:
+	/// folded lines, encoded words and split parameters (`boundary*0=`) then give the same result.
+	fn contentType_isSearched(raw: &[u8]) -> Result<bool, ImapError>
 	{
 		let (header,_) = parse_header(raw).map_err(|_| ImapError::MAIL_NOT_FOUND)?;
 		if (header.get_value_raw().len() > ImapLimits::MAIL_MIME_HEADER_VALUE_MAXIMUM_BYTES)
@@ -1207,12 +1219,20 @@ impl ImapMailParser
 			return Err(ImapError::RESOURCE_LIMIT);
 		}
 		let contentType = parse_content_type(&header.get_value());
-		if (contentType.mimetype.starts_with("multipart/")
-			&& contentType.params.get("boundary").is_some_and(|boundary| boundary.len() > ImapLimits::MAIL_BOUNDARY_MAXIMUM_BYTES))
+		if (!contentType.mimetype.starts_with("multipart/"))
+		{
+			return Ok(false);
+		}
+		let Some(boundary) = contentType.params.get("boundary")
+		else
+		{
+			return Ok(false);
+		};
+		if (boundary.len() > ImapLimits::MAIL_BOUNDARY_MAXIMUM_BYTES)
 		{
 			return Err(ImapError::RESOURCE_LIMIT);
 		}
-		return Ok(());
+		return Ok(true);
 	}
 
 	fn bodyContent_apply(mailData: &mut ImapMail, root: &ParsedMail) -> Result<(), ImapError>
@@ -2285,6 +2305,109 @@ mod tests
 				assert!(matches!(ImapMailParser::mail_parse(raw.as_bytes()),Err(ImapError::RESOURCE_LIMIT)),"{parameters}");
 			}
 		}
+	}
+
+	fn repeatedMultiparts_get(contentType: &str, count: usize, body: &str) -> String
+	{
+		return format!("Content-Type:{contentType}\r\n\r\n--b\r\n").repeat(count) + body;
+	}
+
+	#[test]
+	fn mailParser_boundsTheSearchOfNestedBoundaries()
+	{
+		let dashes = "-".repeat(998) + "\r\n";
+		let body = &dashes.repeat(ImapLimits::MAIL_CONTENT_MAXIMUM_BYTES / dashes.len() - 100);
+		for count in [23,250]
+		{
+			let attack = (0..count)
+				.map(|level| format!("{}{level:03}","-".repeat(67)))
+				.map(|boundary| format!("Content-Type: multipart/mixed; boundary={boundary}\r\n\r\n--{boundary}\r\n"))
+				.collect::<String>() + body;
+			assert!(attack.len() <= ImapLimits::MAIL_CONTENT_MAXIMUM_BYTES);
+			assert!(matches!(ImapMailParser::mail_parse(attack.as_bytes()),Err(ImapError::RESOURCE_LIMIT)));
+		}
+	}
+
+	#[test]
+	fn mailParser_countsTheSameMultipartsAsMailparse()
+	{
+		let body = "a".repeat(2 * 1024 * 1024);
+		let mut splitCount = 0;
+		for contentType in [
+			" multipart/mixed; boundary=b",
+			"MULTIPART/Mixed; BOUNDARY=\"b\"",
+			"\r\n\tmultipart/mixed;\r\n boundary=b",
+			"   multipart/unknown (comment); boundary=b",
+			" =?utf-8?Q?multipart/mixed?= ; boundary=b",
+			" =?utf-8?B?bXVsdGlwYXJ0L21peGVkOyBib3VuZGFyeT1i?=",
+			" multipart/mixed; boundary*=utf-8''%62",
+			" multipart/mixed; boundary*0=b",
+			" (comment) multipart/mixed; boundary=b",
+			" \"multipart/mixed\"; boundary=b",
+			" multipart/mixed; name=b",
+			" message/rfc822; boundary=b",
+		]
+		{
+			let isSplit = !parse_mail(repeatedMultiparts_get(contentType,1,"a").as_bytes()).unwrap().subparts.is_empty();
+			splitCount += usize::from(isSplit);
+			let result = ImapMailParser::mail_parse(repeatedMultiparts_get(contentType,200,&body).as_bytes()).map(|_| ());
+			assert_eq!(result.is_err(),isSplit,"{contentType}");
+		}
+		assert_eq!(splitCount,8);
+	}
+
+	#[test]
+	fn mailParser_keepsLargeDigestsReadable()
+	{
+		const ATTACHED_MAXIMUM: usize = 20;
+
+		let line = "QUJD".repeat(19) + "\r\n";
+		let content = line.repeat(ImapLimits::MAIL_CONTENT_MAXIMUM_BYTES / ATTACHED_MAXIMUM / line.len() - 20);
+		let attached = (0..ATTACHED_MAXIMUM).map(|index| format!(
+			concat!(
+				"--digest\r\nContent-Type: message/rfc822\r\nContent-Disposition: attachment; filename=\"{0}.eml\"\r\n\r\n",
+				"Subject: {0}\r\nContent-Type: multipart/mixed; boundary=\"mixed{0}\"\r\n\r\n",
+				"--mixed{0}\r\nContent-Type: multipart/alternative; boundary=\"text{0}\"\r\n\r\n",
+				"--text{0}\r\nContent-Type: text/plain\r\n\r\ntext\r\n--text{0}--\r\n",
+				"--mixed{0}\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n{1}--mixed{0}--\r\n",
+			),
+			index,content,
+		)).collect::<String>();
+		let raw = format!(
+			"Subject: digest\r\nContent-Type: multipart/mixed; boundary=digest\r\n\r\n--digest\r\nContent-Type: text/plain\r\n\r\nforwarded\r\n{attached}--digest--\r\n",
+		);
+		assert!(raw.len() > ImapLimits::MAIL_CONTENT_MAXIMUM_BYTES * 9 / 10 && raw.len() <= ImapLimits::MAIL_CONTENT_MAXIMUM_BYTES);
+
+		let parsed = ImapMailParser::mail_parse(raw.as_bytes()).unwrap();
+		let mut mail = ImapMail::default();
+		ImapMailParser::bodyContent_apply(&mut mail,&parsed).unwrap();
+		assert_eq!(mail.attachement.len(),ATTACHED_MAXIMUM);
+		assert!(matches!(mail.content,ImapMailContentType::Text(ref text) if text.contains("forwarded")));
+	}
+
+	#[test]
+	fn mailParser_keepsLargeMailsWithAttachmentsReadable()
+	{
+		let line = "QUJD".repeat(19) + "\r\n";
+		let content = line.repeat(5 * 1024 * 1024 / line.len());
+		let attachments = (0..3).map(|index| format!(
+			"--m\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"{index}.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{content}",
+		)).collect::<String>();
+		let raw = format!(
+			concat!(
+				"Content-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: multipart/related; boundary=r\r\n\r\n",
+				"--r\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n",
+				"--a\r\nContent-Type: text/plain\r\n\r\ntext\r\n--a\r\nContent-Type: text/html\r\n\r\n<b>html</b>\r\n--a--\r\n--r--\r\n{}--m--\r\n",
+			),
+			attachments,
+		);
+
+		let parsed = ImapMailParser::mail_parse(raw.as_bytes()).unwrap();
+		let mut mail = ImapMail::default();
+		ImapMailParser::bodyContent_apply(&mut mail,&parsed).unwrap();
+		assert_eq!(mail.attachement.len(),3);
+		assert!(mail.attachement.iter().all(|attachment| attachment.data.len() > 3 * 1024 * 1024));
+		assert!(matches!(mail.content,ImapMailContentType::Html(ref html) if html.contains("html")));
 	}
 
 	#[test]

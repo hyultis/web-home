@@ -60,6 +60,7 @@ pub enum ModuleErrors
 	ConfigError(Hconfig::Errors),
 	SavedIsNewer,
 	InvalidId,
+	QuotaReached,
 	Empty
 }
 
@@ -97,6 +98,12 @@ impl Default for ModuleContent
 
 impl ModuleContent
 {
+	#[cfg(feature = "ssr")]
+	const ACCOUNT_MODULE_MAXIMUM: usize = 256;
+	/// Same total as the password rotation, which has to send every module back at once.
+	#[cfg(feature = "ssr")]
+	const ACCOUNT_CONTENT_MAXIMUM_BYTES: usize = 64 * 1024 * 1024;
+
 	pub fn new(name: ModuleID,typeModule: String) -> Self
 	{
 		Self {
@@ -112,6 +119,51 @@ impl ModuleContent
 			id: name.clone(),
 			..Default::default()
 		}
+	}
+
+	/// Must be called before the first write: a rejected batch must not be partially saved.
+	/// An account already above a limit can still update its modules as long as it does not grow.
+	#[cfg(feature = "ssr")]
+	pub(crate) fn batch_validate(config: &Hconfig::HConfig::HConfig, contents: &[Self]) -> Result<(), ModuleErrors>
+	{
+		use std::collections::HashMap;
+		use Hconfig::tinyjson::JsonValue;
+
+		if (contents.iter().any(|content| !content.id.isValid()))
+		{
+			return Err(ModuleErrors::InvalidId);
+		}
+
+		let mut sizes = HashMap::new();
+		if let Some(JsonValue::Object(ref modules)) = config.value_get("modules")
+		{
+			for (id,module) in modules
+			{
+				let size = match module
+				{
+					JsonValue::Object(module) => match module.get("content")
+					{
+						Some(JsonValue::String(content)) => content.len(),
+						_ => 0,
+					},
+					_ => 0,
+				};
+				sizes.insert(id.clone(),size);
+			}
+		}
+		let countBefore = sizes.len();
+		let bytesBefore = sizes.values().sum::<usize>();
+		for content in contents
+		{
+			sizes.insert(content.id.id.clone(),content.content.len());
+		}
+		let bytes = sizes.values().sum::<usize>();
+		if ((sizes.len() > Self::ACCOUNT_MODULE_MAXIMUM && sizes.len() > countBefore)
+			|| (bytes > Self::ACCOUNT_CONTENT_MAXIMUM_BYTES && bytes > bytesBefore))
+		{
+			return Err(ModuleErrors::QuotaReached);
+		}
+		return Ok(());
 	}
 
 	#[cfg(feature = "ssr")]
@@ -294,7 +346,7 @@ mod tests
 {
 	use Hconfig::tinyjson::JsonValue;
 
-	use super::{ModuleContent,ModuleID};
+	use super::{ModuleContent,ModuleErrors,ModuleID};
 
 	#[test]
 	fn moduleId_isOneBoundedPathSegment()
@@ -307,6 +359,40 @@ mod tests
 		{
 			assert!(!ModuleID {id}.isValid());
 		}
+	}
+
+	#[test]
+	fn accountQuota_rejectsGrowthButKeepsExistingModulesEditable()
+	{
+		let directory = std::env::temp_dir().join(format!("webhome-quota-{}",uuid::Uuid::new_v4()));
+		std::fs::create_dir_all(&directory).unwrap();
+		let mut config = Hconfig::HConfig::HConfig::new::<Hconfig::IO::json::WrapperJson>(
+			"quota".to_string(),directory.to_string_lossy().to_string(),
+		).unwrap();
+		let content_get = |id: usize,size: usize| ModuleContent {
+			id: ModuleID {id: id.to_string()},
+			content: "a".repeat(size),
+			..Default::default()
+		};
+		let full = (0..ModuleContent::ACCOUNT_MODULE_MAXIMUM).map(|id| content_get(id,1)).collect::<Vec<_>>();
+		assert!(ModuleContent::batch_validate(&config,&full).is_ok());
+		let modules = full.iter()
+			.map(|content| (content.id.id.clone(),JsonValue::Object(
+				[("content".to_string(),JsonValue::String(content.content.clone()))].into(),
+			)))
+			.collect();
+		config.value_set("modules",JsonValue::Object(modules));
+
+		assert!(ModuleContent::batch_validate(&config,&[content_get(3,50)]).is_ok());
+		assert!(matches!(
+			ModuleContent::batch_validate(&config,&[content_get(ModuleContent::ACCOUNT_MODULE_MAXIMUM,1)]),
+			Err(ModuleErrors::QuotaReached),
+		));
+		assert!(matches!(
+			ModuleContent::batch_validate(&config,&[content_get(3,ModuleContent::ACCOUNT_CONTENT_MAXIMUM_BYTES)]),
+			Err(ModuleErrors::QuotaReached),
+		));
+		std::fs::remove_dir_all(directory).unwrap();
 	}
 
 	#[test]

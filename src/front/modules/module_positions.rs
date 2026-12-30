@@ -431,11 +431,9 @@ fn ModulePositionDraw(
 
 	view! {
 		{move || {
-			let style = intoStyle(
-				pos.get(),
-				size.get(),
-				depth.get(),
-			);
+			// Read in its own closure: a move must only change the style, not redraw the module.
+			let (pos,size,depth) = (pos.clone(),size.clone(),depth.clone());
+			let style = move || intoStyle(pos.get(),size.get(),depth.get());
 
 			if editMode.get() {
 				let configButton = configViewOpen.clone().map(|configView| {

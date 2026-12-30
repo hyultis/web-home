@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::collections::{HashMap,VecDeque};
 use std::sync::Arc;
 use leptoaster::ToasterContext;
@@ -55,15 +56,26 @@ enum AiEventReservationResult
 
 impl ModuleRefreshTask
 {
+	/// Below the simultaneous connections accepted by the server, which refuses the others (4 for IMAP).
+	const CONCURRENCY_MAXIMUM: usize = 3;
+
 	fn spawn(self)
 	{
+		let workerCount = self.futures.len().min(Self::CONCURRENCY_MAXIMUM);
+		let pending = Rc::new(RefCell::new(VecDeque::from(self.futures)));
 		self.owner.with(|| {
-			spawn_local_scoped_with_cancellation(async move {
-				for oneFuture in self.futures
-				{
-					oneFuture.await;
-				}
-			});
+			for _ in 0..workerCount
+			{
+				let pending = pending.clone();
+				spawn_local_scoped_with_cancellation(async move {
+					loop
+					{
+						let next = pending.borrow_mut().pop_front();
+						let Some(next) = next else {break};
+						next.await;
+					}
+				});
+			}
 		});
 	}
 }
@@ -74,7 +86,7 @@ mod tests
 	use std::sync::Arc;
 	use std::sync::atomic::{AtomicBool, Ordering};
 
-	use crate::api::modules::ModuleApiError;
+	use crate::api::modules::{ModuleApiError,ModuleReturnUpdate};
 	use crate::api::modules::components::{ModuleContent, ModuleID};
 	use crate::front::ai::{AiConfigDocument,AiConfigHolder,AiProfile,AiProvider};
 	use crate::front::ai::automation::{
@@ -538,6 +550,34 @@ mod tests
 				.collect::<Vec<_>>();
 
 			assert_eq!(orderedIds,["upper-left-a","upper-left-b","upper-right","lower"]);
+		});
+		parentOwner.cleanup();
+	}
+
+	#[test]
+	fn outdatedAnswer_isAConflictOnlyWhenTheServerIsNewer()
+	{
+		let parentOwner = Owner::new();
+		parentOwner.with(|| {
+			let mut holder = ModuleHolder::new();
+			let id = ModuleID {id: "todo".to_string()};
+			let content_get = |timestamp: i64| ModuleContent {
+				id: id.clone(),
+				typeModule: "TODO".to_string(),
+				timestamp,
+				content: "\"text\"".to_string(),
+				..Default::default()
+			};
+			let module = ModuleType::newFromModuleContent(&content_get(5)).unwrap();
+			holder._blocks.insert(id.clone(),ArcRwSignal::new(ModulePositions::newFromModuleContent(content_get(5),module)));
+			let isConflicting = |id: &ModuleID,timestamp: i64| holder.modules_haveNewerRemote(
+				&[(id.clone(),ModuleReturnUpdate::OUTDATED(content_get(timestamp)))].into(),
+			);
+
+			assert!(!isConflicting(&id,4));
+			assert!(!isConflicting(&id,5));
+			assert!(isConflicting(&id,6));
+			assert!(!isConflicting(&ModuleID {id: "removed".to_string()},6));
 		});
 		parentOwner.cleanup();
 	}
@@ -1297,7 +1337,7 @@ impl ModuleHolder
 				.map_err(|error| match error
 				{
 					ModuleApiError::AUTH_REQUIRED => "FRONTAI_AUTOMATION_INTERRUPTED",
-					ModuleApiError::NOT_FOUND | ModuleApiError::SERVER_ERROR =>
+					ModuleApiError::NOT_FOUND | ModuleApiError::QUOTA_REACHED | ModuleApiError::SERVER_ERROR =>
 						"FRONTAI_AUTOMATION_RESERVATION_FAILED",
 				})?;
 			if (!Self::getSingleton().with_untracked(|holder| {
@@ -1835,6 +1875,7 @@ impl ModuleHolder
 		return match error
 		{
 			ModuleApiError::AUTH_REQUIRED => "FRONTAI_INBOX_SAVE_AUTH_REQUIRED",
+			ModuleApiError::QUOTA_REACHED => "FRONTERROR_MODULE_QUOTA_REACHED",
 			ModuleApiError::NOT_FOUND | ModuleApiError::SERVER_ERROR => "FRONTAI_INBOX_SAVE_SERVER_ERROR",
 		};
 	}
@@ -2093,6 +2134,7 @@ impl ModuleHolder
 		return match error
 		{
 			ModuleApiError::AUTH_REQUIRED => "MODULE_CHAT_SAVE_AUTH_REQUIRED",
+			ModuleApiError::QUOTA_REACHED => "FRONTERROR_MODULE_QUOTA_REACHED",
 			ModuleApiError::NOT_FOUND | ModuleApiError::SERVER_ERROR => "MODULE_CHAT_SAVE_SERVER_ERROR",
 		};
 	}
@@ -2124,7 +2166,7 @@ impl ModuleHolder
 		let result = API_module_update(content,false).await.map_err(|error| match error
 		{
 			ModuleApiError::AUTH_REQUIRED => AiConfigSaveError::AUTH_REQUIRED,
-			ModuleApiError::NOT_FOUND | ModuleApiError::SERVER_ERROR => AiConfigSaveError::SERVER_ERROR,
+			ModuleApiError::NOT_FOUND | ModuleApiError::QUOTA_REACHED | ModuleApiError::SERVER_ERROR => AiConfigSaveError::SERVER_ERROR,
 		})?;
 		if (!moduleHolder.with_untracked(|holder| holder.network_generation_isActive(epoch,generation)))
 		{
@@ -2325,13 +2367,21 @@ impl ModuleHolder
 
 	pub(crate) fn network_deferredCall(moduleHolder: ArcRwSignal<ModuleHolder>, epoch: ModuleHolderEpoch, toaster: ToasterContext, apiCall: impl FnOnce(ArcRwSignal<ModuleHolder>) -> Option<ApiCall>, toastingSuccess: Option<AllFrontUIEnum>) -> impl Future<Output = ()>
 	{
+		return async move {
+			let _ = Self::network_deferredCall_isDone(moduleHolder,epoch,toaster,apiCall,toastingSuccess).await;
+		};
+	}
+
+	/// Same as `network_deferredCall`, returns true only when the call was made and fully succeeded.
+	pub(crate) fn network_deferredCall_isDone(moduleHolder: ArcRwSignal<ModuleHolder>, epoch: ModuleHolderEpoch, toaster: ToasterContext, apiCall: impl FnOnce(ArcRwSignal<ModuleHolder>) -> Option<ApiCall>, toastingSuccess: Option<AllFrontUIEnum>) -> impl Future<Output = bool>
+	{
 		async move {
-			let Some(networkGeneration) = moduleHolder.with_untracked(|holder| holder.network_generation_get(epoch)) else {return};
-			let Some(apiCall) = apiCall(moduleHolder.clone()) else {return;};
+			let Some(networkGeneration) = moduleHolder.with_untracked(|holder| holder.network_generation_get(epoch)) else {return false};
+			let Some(apiCall) = apiCall(moduleHolder.clone()) else {return false;};
 			let mut apiResult = apiCall.await;
 			if (!moduleHolder.with_untracked(|holder| holder.network_generation_isActive(epoch,networkGeneration)))
 			{
-				return;
+				return false;
 			}
 			let hasErrors = !apiResult.error.is_empty();
 			let authenticationRequired = apiResult.authenticationRequired;
@@ -2351,7 +2401,7 @@ impl ModuleHolder
 					toastingErr(&toaster, err).await;
 					if (!moduleHolder.with_untracked(|holder| holder.network_generation_isActive(epoch,networkGeneration)))
 					{
-						return;
+						return false;
 					}
 				}
 			};
@@ -2363,7 +2413,7 @@ impl ModuleHolder
 					toastingErr(&toaster, AllFrontErrorEnum::CRYPTO_STORAGE_FAILED).await;
 				}
 				Self::lifecycle_closeIf(epoch);
-				return;
+				return false;
 			}
 
 			if (!hasErrors)
@@ -2373,7 +2423,7 @@ impl ModuleHolder
 					toaster_helpers::toastingSuccess(&toaster, toastingSuccess).await;
 					if (!moduleHolder.with_untracked(|holder| holder.network_generation_isActive(epoch,networkGeneration)))
 					{
-						return;
+						return false;
 					}
 				}
 			}
@@ -2385,6 +2435,7 @@ impl ModuleHolder
 			{
 				refreshTask.spawn();
 			}
+			return !hasErrors;
 		}
 	}
 
@@ -2493,6 +2544,23 @@ impl ModuleHolder
 		return Ok(moduleToUpdateData);
 	}
 
+	/// The server also answers `OUTDATED` when it already has this version, or a later save of this same page.
+	fn modules_haveNewerRemote(&self, results: &HashMap<ModuleID, ModuleReturnUpdate>) -> bool
+	{
+		return results.iter().any(|(id,result)| {
+			let ModuleReturnUpdate::OUTDATED(remote) = result else {return false};
+			let localTimestamp = if (*id == self._links.id_get())
+			{
+				Some(self._links.cache_time())
+			}
+			else
+			{
+				self._blocks.get(id).map(|module| module.with_untracked(|module| module.inner().cache_time()))
+			};
+			return localTimestamp.is_some_and(|localTimestamp| remote.timestamp > localTimestamp);
+		});
+	}
+
 	async fn network_modules_update_async((moduleToUpdate, overwrite): (Vec<ModuleContent>, bool)) -> API_return_apply
 	{
 		if(moduleToUpdate.len()==0) {return API_return_apply::default();}
@@ -2501,7 +2569,13 @@ impl ModuleHolder
 
 		match API_modules_update(moduleToUpdate, overwrite).await
 		{
-			Ok(_) => {},
+			Ok(results) => {
+				let isConflicting = Self::getSingleton().with_untracked(|holder| holder.modules_haveNewerRemote(&results));
+				if (isConflicting)
+				{
+					apiReturn.error.push(AllFrontErrorEnum::MODULE_OUTDATED);
+				}
+			},
 			Err(err) => {
 				Self::network_error_apply(&mut apiReturn, err);
 				return apiReturn;

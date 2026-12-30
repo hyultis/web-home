@@ -447,6 +447,11 @@ async fn sync_weather_api(
 			return;
 		};
 
+		if (!resp.ok())
+		{
+			return;
+		}
+
 		// On récupère le body en texte (JSON)
 		let Ok(text_promise) = resp.text().map_err(|_| "text() failed")
 		else
@@ -470,7 +475,24 @@ async fn sync_weather_api(
 		text
 	};
 
-	let mut weatherResult = WeatherApiResult {
+	if (!moduleActions.lifecycle_isActive())
+	{
+		return;
+	}
+	// The previous forecast stays displayed when the answer has nothing usable.
+	let Some(weatherResult) = weatherResult_get(text)
+	else
+	{
+		return;
+	};
+	weatherContent.update(|content| {
+		*content = Some(weatherResult);
+	});
+}
+
+fn weatherResult_get(text: String) -> Option<WeatherApiResult>
+{
+	let mut result = WeatherApiResult {
 		unit: tempUnit {
 			temp: "".to_string(),
 			precipitation: "".to_string(),
@@ -485,18 +507,12 @@ async fn sync_weather_api(
 	{
 		Ok(Value::Object(obj)) =>
 		{
-			for (key, value) in obj.into_iter()
+			for (key, value) in obj.iter()
 			{
 				match key.as_ref()
 				{
-					"hourly_units" =>
-					{
-						json_read_hourly_units(&mut weatherResult, &value);
-					}
-					"hourly" =>
-					{
-						json_read_hourly(&mut weatherResult, &value);
-					}
+					"hourly_units" => json_read_hourly_units(&mut result, value),
+					"hourly" => json_read_hourly(&mut result, value),
 					_ =>
 					{}
 				}
@@ -505,19 +521,12 @@ async fn sync_weather_api(
 		Err(e) =>
 		{
 			HWebTrace!("error : {:?}", e);
-			// TODO
 		}
 		_ =>
 		{}
 	}
 
-	if (!moduleActions.lifecycle_isActive())
-	{
-		return;
-	}
-	weatherContent.update(|content| {
-		*content = Some(weatherResult);
-	});
+	return (!result.days.is_empty()).then_some(result);
 }
 
 fn json_read_hourly(result: &mut WeatherApiResult, json: &Value)
@@ -593,25 +602,34 @@ fn json_read_hourly(result: &mut WeatherApiResult, json: &Value)
 	}
 
 	let mut finalResult: HashMap<Date, WeatherApiResultOneDayByHour> = HashMap::new();
-	for (i, time) in times.iter().enumerate()
+	let hours = times.iter()
+		.zip(&apparent_temperature)
+		.zip(&precipitation_probability)
+		.zip(&wind_speed_10m)
+		.zip(&code);
+	for ((((time, temperature), precipitation), wind), code) in hours
 	{
-		let dt = OffsetDateTime::from_unix_timestamp(*time as i64).unwrap();
-		let dateTime = dt.to_offset(UtcOffset::current_local_offset().unwrap());
+		let Ok(dt) = OffsetDateTime::from_unix_timestamp(*time as i64)
+		else
+		{
+			continue;
+		};
+		let dateTime = dt.to_offset(UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC));
 		let date = dateTime.date();
 		let hour = dateTime.hour();
 
 		if let Some(finalData) = finalResult.get_mut(&date)
 		{
-			finalData.temp.push(apparent_temperature[i]);
-			finalData.precipitation.push(precipitation_probability[i]);
+			finalData.temp.push(*temperature);
+			finalData.precipitation.push(*precipitation);
 
 			let hour = dateTime.hour();
 			if (!weatherHour_isDisplayed(hour))
 			{
 				continue;
 			}
-			finalData.codes.push(code[i]);
-			finalData.winds.push(wind_speed_10m[i]);
+			finalData.codes.push(*code);
+			finalData.winds.push(*wind);
 		}
 		else
 		{
@@ -619,19 +637,19 @@ fn json_read_hourly(result: &mut WeatherApiResult, json: &Value)
 			let mut defaultCodes = vec![];
 			if (weatherHour_isDisplayed(hour))
 			{
-				defaultWind = vec![wind_speed_10m[i]]
+				defaultWind = vec![*wind]
 			}
 			if (weatherHour_isDisplayed(hour))
 			{
-				defaultCodes = vec![code[i]]
+				defaultCodes = vec![*code]
 			}
 
 			finalResult.insert(
 				date,
 				WeatherApiResultOneDayByHour {
 					day: date,
-					temp: vec![apparent_temperature[i]],
-					precipitation: vec![precipitation_probability[i]],
+					temp: vec![*temperature],
+					precipitation: vec![*precipitation],
 					winds: defaultWind,
 					codes: defaultCodes,
 				},
@@ -655,7 +673,7 @@ fn weatherHour_isDisplayed(hour: u8) -> bool
 #[cfg(test)]
 mod weatherHour_tests
 {
-	use super::{WeatherWmoPresentation,weatherHour_isDisplayed};
+	use super::{WeatherWmoPresentation,weatherHour_isDisplayed,weatherResult_get};
 	use std::path::Path;
 
 	#[test]
@@ -665,6 +683,26 @@ mod weatherHour_tests
 		assert!(weatherHour_isDisplayed(8));
 		assert!(weatherHour_isDisplayed(22));
 		assert!(!weatherHour_isDisplayed(23));
+	}
+
+	#[test]
+	fn unusableAnswers_giveNoForecast()
+	{
+		for answer in ["","<html>","[]",r#"{"error":true,"reason":"limit"}"#,r#"{"hourly":{"time":[1767049200]}}"#]
+		{
+			assert!(weatherResult_get(answer.to_string()).is_none(),"{answer}");
+		}
+	}
+
+	#[test]
+	fn incompleteSeries_keepOnlyTheCompleteHours()
+	{
+		let answer = r#"{"hourly":{"time":[1767092400,1767096000,99999999999999999],"weather_code":[1,2,3],
+			"precipitation_probability":[0,10],"wind_speed_10m":[1.0,2.0,3.0],"apparent_temperature":[4.0,5.0,60.0]}}"#;
+		let result = weatherResult_get(answer.to_string()).unwrap();
+
+		assert_eq!(result.days.len(),1);
+		assert_eq!(result.days[0].temp_max,5.0);
 	}
 
 	#[test]

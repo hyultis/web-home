@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -419,6 +419,41 @@ impl SessionAttempts
 	}
 }
 
+/// Site-wide limit: the attempts of a session are forgotten as soon as its cookie is dropped.
+#[derive(Default)]
+struct RegistrationLimiter
+{
+	registrations: Mutex<VecDeque<i64>>,
+}
+
+impl RegistrationLimiter
+{
+	const REGISTRATION_MAXIMUM: usize = 20;
+	const WINDOW_SECONDS: i64 = 3_600;
+
+	fn singleton() -> &'static Self
+	{
+		static SINGLETON: OnceLock<RegistrationLimiter> = OnceLock::new();
+		return SINGLETON.get_or_init(Self::default);
+	}
+
+	/// Counts one registration, or returns when the next one becomes possible.
+	fn registration_reserve(&self, now: i64) -> Option<i64>
+	{
+		let mut registrations = self.registrations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		while (registrations.front().is_some_and(|oldest| oldest.saturating_add(Self::WINDOW_SECONDS) <= now))
+		{
+			registrations.pop_front();
+		}
+		if (registrations.len() >= Self::REGISTRATION_MAXIMUM)
+		{
+			return registrations.front().map(|oldest| oldest.saturating_add(Self::WINDOW_SECONDS));
+		}
+		registrations.push_back(now);
+		return None;
+	}
+}
+
 #[derive(Default)]
 struct AccountAttemptRegistry
 {
@@ -626,8 +661,12 @@ impl UserBackHelper
 		let identity = UserConfigIdentity::fromGeneratedId(&generatedId)?;
 		let sessionAttempts = SessionAttempts::current(SIGN_ATTEMPT_POLICY).await?;
 		let _guard = UserMutationRegistry::singleton().lock_get(&identity)?.lock_arc().await;
-		let mut config = Self::getUserConfigFromIdentity(&identity, true)?;
-		let alreadyExists = config.value_get("dateSignUp").is_some();
+		let alreadyExists = match Self::getUserConfigFromIdentity(&identity, false)
+		{
+			Ok(config) => config.value_get("dateSignUp").is_some(),
+			Err(UserBackHelperError::LoginError(LoginStatusErrors::USER_NOT_FOUND)) => false,
+			Err(error) => return Err(error),
+		};
 
 		if (alreadyExists)
 		{
@@ -636,7 +675,13 @@ impl UserBackHelper
 			return Ok(false);
 		}
 
+		if let Some(lockedUntil) = RegistrationLimiter::singleton().registration_reserve(OffsetDateTime::now_utc().unix_timestamp())
+		{
+			return Err(UserBackHelperError::LoginError(LoginStatusErrors::LOCKED(lockedUntil)));
+		}
 		let verifier = CredentialVerifier::create(hashedPwd).await?;
+		// Opening it creates the file: only once the registration is accepted.
+		let mut config = Self::getUserConfigFromIdentity(&identity, true)?;
 		config.value_set("dateSignUp", JsonValue::String(format!("{}", OffsetDateTime::now_utc())));
 		config.value_set(CredentialVerifier::CONFIG_FIELD, JsonValue::String(verifier));
 		Self::credentialVersion_set(&mut config,0);
@@ -1163,6 +1208,20 @@ mod tests
 			HConfigManager::singleton().confPath_set(self.previousPath.clone());
 			let _ = std::fs::remove_dir_all(&self.testPath);
 		}
+	}
+
+	#[test]
+	fn registrationLimiter_reopensWhenTheOldestRegistrationLeavesTheWindow()
+	{
+		let limiter = RegistrationLimiter::default();
+		for index in 0..RegistrationLimiter::REGISTRATION_MAXIMUM as i64
+		{
+			assert_eq!(limiter.registration_reserve(1_000 + index),None);
+		}
+		let reopening = 1_000 + RegistrationLimiter::WINDOW_SECONDS;
+		assert_eq!(limiter.registration_reserve(2_000),Some(reopening));
+		assert_eq!(limiter.registration_reserve(reopening),None);
+		assert_eq!(limiter.registration_reserve(reopening),Some(reopening + 1));
 	}
 
 	#[test]

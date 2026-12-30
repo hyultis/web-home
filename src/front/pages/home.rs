@@ -298,8 +298,9 @@ fn editMode_validate(
 				let editModeInnerValidate = editModeInnerValidate.clone();
 				let toasterInnerValidate = toasterInnerValidate.clone();
 				ModuleHolder::task_spawn(lifecycleEpoch, async move {
-					ModuleHolder::network_deferredCall(ModuleHolder::getSingleton(), lifecycleEpoch, toasterInnerValidate.clone(), |holder|ModuleHolder::network_modules_update_caller(holder), Some(AllFrontUIEnum::HOME_CHANGE_OK)).await;
-					if (ModuleHolder::lifecycle_isActive(lifecycleEpoch))
+					let isSaved = ModuleHolder::network_deferredCall_isDone(ModuleHolder::getSingleton(), lifecycleEpoch, toasterInnerValidate.clone(), |holder|ModuleHolder::network_modules_update_caller(holder), Some(AllFrontUIEnum::HOME_CHANGE_OK)).await;
+					// After a failure the edition stays open: it can be saved again or cancelled.
+					if (isSaved && ModuleHolder::lifecycle_isActive(lifecycleEpoch))
 					{
 						let _ = ModuleHolder::getSingleton().try_update(ModuleHolder::edition_end);
 						editModeInnerValidate.update(|content| {

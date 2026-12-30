@@ -1,8 +1,104 @@
-use time::Duration;
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use time::{Duration, OffsetDateTime};
 use tower_sessions::{
 	cookie::{Cookie, SameSite},
-	Expiry, MemoryStore, Session, SessionManagerLayer,
+	session::{Id, Record},
+	session_store, Expiry, Session, SessionManagerLayer, SessionStore,
 };
+
+type SessionStoreFuture<'a,T> = Pin<Box<dyn Future<Output = session_store::Result<T>> + Send + 'a>>;
+
+#[derive(Debug, Default)]
+struct SessionRecords
+{
+	records: HashMap<Id, Record>,
+	nextPurge: Option<OffsetDateTime>,
+}
+
+/// In-memory sessions like `tower_sessions::MemoryStore`, which never drops the expired ones.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PurgedSessionStore(Arc<Mutex<SessionRecords>>);
+
+impl PurgedSessionStore
+{
+	const PURGE_INTERVAL: Duration = Duration::minutes(10);
+
+	fn records_get(&self) -> MutexGuard<'_, SessionRecords>
+	{
+		return self.0.lock().unwrap_or_else(PoisonError::into_inner);
+	}
+
+	fn record_create(&self, record: &mut Record, now: OffsetDateTime)
+	{
+		let mut store = self.records_get();
+		if (store.nextPurge.is_none_or(|nextPurge| nextPurge <= now))
+		{
+			store.records.retain(|_, record| record.expiry_date > now);
+			store.nextPurge = Some(now + Self::PURGE_INTERVAL);
+		}
+		while (store.records.contains_key(&record.id))
+		{
+			record.id = Id::default();
+		}
+		store.records.insert(record.id, record.clone());
+	}
+}
+
+// `SessionStore` is an `async_trait`: the signatures are the ones this macro generates.
+impl SessionStore for PurgedSessionStore
+{
+	fn create<'store, 'record, 'future>(&'store self, record: &'record mut Record) -> SessionStoreFuture<'future,()>
+	where
+		'store: 'future,
+		'record: 'future,
+		Self: 'future,
+	{
+		return Box::pin(async move {
+			self.record_create(record, OffsetDateTime::now_utc());
+			return Ok(());
+		});
+	}
+
+	fn save<'store, 'record, 'future>(&'store self, record: &'record Record) -> SessionStoreFuture<'future,()>
+	where
+		'store: 'future,
+		'record: 'future,
+		Self: 'future,
+	{
+		return Box::pin(async move {
+			self.records_get().records.insert(record.id, record.clone());
+			return Ok(());
+		});
+	}
+
+	fn load<'store, 'id, 'future>(&'store self, id: &'id Id) -> SessionStoreFuture<'future,Option<Record>>
+	where
+		'store: 'future,
+		'id: 'future,
+		Self: 'future,
+	{
+		return Box::pin(async move {
+			let now = OffsetDateTime::now_utc();
+			return Ok(self.records_get().records.get(id).filter(|record| record.expiry_date > now).cloned());
+		});
+	}
+
+	fn delete<'store, 'id, 'future>(&'store self, id: &'id Id) -> SessionStoreFuture<'future,()>
+	where
+		'store: 'future,
+		'id: 'future,
+		Self: 'future,
+	{
+		return Box::pin(async move {
+			self.records_get().records.remove(id);
+			return Ok(());
+		});
+	}
+}
 
 pub(crate) struct SessionCookie;
 
@@ -12,12 +108,12 @@ impl SessionCookie
 	const COOKIE_PATH: &'static str = "/";
 	const INACTIVITY_DURATION: Duration = Duration::days(1);
 
-	pub(crate) fn layer_get() -> SessionManagerLayer<MemoryStore>
+	pub(crate) fn layer_get() -> SessionManagerLayer<PurgedSessionStore>
 	{
-		return Self::layerWithStore_get(MemoryStore::default());
+		return Self::layerWithStore_get(PurgedSessionStore::default());
 	}
 
-	fn layerWithStore_get(store: MemoryStore) -> SessionManagerLayer<MemoryStore>
+	fn layerWithStore_get(store: PurgedSessionStore) -> SessionManagerLayer<PurgedSessionStore>
 	{
 		return SessionManagerLayer::new(store)
 			.with_name(Self::COOKIE_NAME)
@@ -100,9 +196,9 @@ mod tests
 	use axum::routing::get;
 	use axum::{middleware, Router};
 	use tower::ServiceExt;
-	use tower_sessions::{session::Id, MemoryStore, Session, SessionStore};
+	use tower_sessions::{session::{Id, Record}, Session, SessionStore};
 
-	use super::SessionCookie;
+	use super::{PurgedSessionStore, SessionCookie};
 
 	struct SessionCookieHeaderTest;
 
@@ -148,6 +244,29 @@ mod tests
 	}
 
 	#[test]
+	fn sessionStore_purgesExpiredRecordsOnly()
+	{
+		let store = PurgedSessionStore::default();
+		let now = time::OffsetDateTime::now_utc();
+		let record_get = |minutes: i64| Record {
+			id: Id::default(),
+			data: Default::default(),
+			expiry_date: now + time::Duration::minutes(minutes),
+		};
+		let mut expired = record_get(1);
+		let mut active = record_get(60);
+		store.record_create(&mut expired,now);
+		store.record_create(&mut active,now);
+		assert_eq!(store.records_get().records.len(),2);
+
+		let mut latest = record_get(60);
+		store.record_create(&mut latest,now + PurgedSessionStore::PURGE_INTERVAL);
+		let records = store.records_get();
+		assert!(!records.records.contains_key(&expired.id));
+		assert!(records.records.contains_key(&active.id) && records.records.contains_key(&latest.id));
+	}
+
+	#[test]
 	fn sessionCookie_httpHeaderHasProductionSecurityAttributes()
 	{
 		let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -178,7 +297,7 @@ mod tests
 	{
 		let runtime = tokio::runtime::Runtime::new().unwrap();
 		runtime.block_on(async {
-			let store = MemoryStore::default();
+			let store = PurgedSessionStore::default();
 			let router = Router::new()
 				.route("/session", get(SessionCookieHeaderTest::session_create))
 				.route("/session/read", get(SessionCookieHeaderTest::session_read))
@@ -217,7 +336,7 @@ mod tests
 	{
 		let runtime = tokio::runtime::Runtime::new().unwrap();
 		runtime.block_on(async {
-			let store = MemoryStore::default();
+			let store = PurgedSessionStore::default();
 			let router = Router::new()
 				.route("/session", get(SessionCookieHeaderTest::authenticatedSession_create))
 				.route("/session/error", get(SessionCookieHeaderTest::authenticatedSession_serverError))
@@ -251,7 +370,7 @@ mod tests
 	{
 		let runtime = tokio::runtime::Runtime::new().unwrap();
 		runtime.block_on(async {
-			let store = MemoryStore::default();
+			let store = PurgedSessionStore::default();
 			let router = Router::new()
 				.route("/session", get(SessionCookieHeaderTest::authenticatedSession_create))
 				.route("/session/error", get(SessionCookieHeaderTest::anonymous_serverError))

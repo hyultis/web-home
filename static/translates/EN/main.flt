@@ -40,8 +40,9 @@ FRONTERROR_CRYPTO_DECRYPT_FAILED = Stored data could not be decrypted and was no
 FRONTERROR_AI_CONFIG_INVALID = The encrypted AI configuration is invalid and was not loaded
 FRONTERROR_AI_CHAT_INVALID = The encrypted AI chat history is invalid and was not loaded
 FRONTERROR_AI_INBOX_INVALID = The encrypted AI alerts and pending actions are invalid and were not loaded
-FRONTERROR_MODULE_OUTDATED = The module is older than the server version
+FRONTERROR_MODULE_OUTDATED = A newer version exists on the server. Your changes were not saved
 FRONTERROR_MODULE_NOTEXIST = The module does not exist
+FRONTERROR_MODULE_QUOTA_REACHED = Account storage limit reached. Your changes were not saved
 
 #front utility
 FRONTUI_VALID = Validate

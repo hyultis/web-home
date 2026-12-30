@@ -17,6 +17,7 @@ pub enum ModuleApiError
 {
 	AUTH_REQUIRED,
 	NOT_FOUND,
+	QUOTA_REACHED,
 	SERVER_ERROR,
 }
 
@@ -47,6 +48,10 @@ impl ModuleApiError
 		use Htrace::components::level::Level;
 		use Htrace::HTrace;
 
+		if (matches!(error,crate::api::modules::components::ModuleErrors::QuotaReached))
+		{
+			return Self::QUOTA_REACHED;
+		}
 		HTrace!((Level::ERROR) "module API persistence failed: {:?}", error);
 		return Self::SERVER_ERROR;
 	}
@@ -79,6 +84,7 @@ pub async fn API_module_update(content: ModuleContent, overwrite:bool) -> Result
 	let mut mutation = AuthenticatedUser::mutation_begin().await.map_err(ModuleApiError::fromUserBackError)?;
 	let config = mutation.config_getMut();
 	let mut content = content;
+	ModuleContent::batch_validate(config,std::slice::from_ref(&content)).map_err(ModuleApiError::fromModuleError)?;
 
 	match content.update(config,overwrite) {
 		Ok(_) => {}
@@ -105,6 +111,7 @@ pub async fn API_module_updateIfCurrent(
 	use crate::api::modules::components::ModuleErrors;
 	let mut mutation = AuthenticatedUser::mutation_begin().await.map_err(ModuleApiError::fromUserBackError)?;
 	let config = mutation.config_getMut();
+	ModuleContent::batch_validate(config,std::slice::from_ref(&content)).map_err(ModuleApiError::fromModuleError)?;
 	let mut current = ModuleContent::newFromName(&content.id);
 	match current.retrieve(config)
 	{
@@ -146,11 +153,7 @@ pub async fn API_modules_update(contents: Vec<ModuleContent>, overwrite:bool) ->
 	let mut mutation = AuthenticatedUser::mutation_begin().await.map_err(ModuleApiError::fromUserBackError)?;
 	let config = mutation.config_getMut();
 	let mut returning = HashMap::new();
-	if (contents.iter().any(|content| !content.id.isValid()))
-	{
-		// Checked before the first write: a rejected batch must not be partially saved.
-		return Err(ModuleApiError::fromModuleError(ModuleErrors::InvalidId));
-	}
+	ModuleContent::batch_validate(config,&contents).map_err(ModuleApiError::fromModuleError)?;
 
 	for mut content in contents {
 		match content.update(config,overwrite) {

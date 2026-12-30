@@ -51,8 +51,51 @@ impl ImapLimits
 	const MAIL_HEADER_MAXIMUM: usize = 100;
 	const MAIL_RENDERED_CONTENT_MAXIMUM_BYTES: usize = 24 * 1024 * 1024;
 	const MAIL_RENDERED_INLINE_MAXIMUM_BYTES: usize = 8 * 1024 * 1024;
+	/// Everything received by one operation. The largest legitimate ones are a 16 MiB mail,
+	/// and 64 mailbox searches followed by 100 headers of 64 KiB.
+	const OPERATION_RESPONSE_MAXIMUM_BYTES: usize = 32 * 1024 * 1024;
 	const OPERATION_TIMEOUT: Duration = Duration::from_secs(90);
 	const SYNC_KNOWN_UID_MAXIMUM: usize = Self::MAIL_HEADER_MAXIMUM;
+}
+
+/// The IMAP client buffers each whole response before handing it over, whatever its size:
+/// the only place to bound its memory is the connection itself.
+struct BoundedImapStream<T>
+{
+	stream: T,
+	remainingBytes: usize,
+}
+
+impl<T: Read> Read for BoundedImapStream<T>
+{
+	fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize>
+	{
+		if (buffer.is_empty())
+		{
+			return Ok(0);
+		}
+		if (self.remainingBytes == 0)
+		{
+			return Err(std::io::Error::other("IMAP response limit reached"));
+		}
+		let length = buffer.len().min(self.remainingBytes);
+		let read = self.stream.read(&mut buffer[..length])?;
+		self.remainingBytes -= read;
+		return Ok(read);
+	}
+}
+
+impl<T: Write> Write for BoundedImapStream<T>
+{
+	fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize>
+	{
+		return self.stream.write(buffer);
+	}
+
+	fn flush(&mut self) -> std::io::Result<()>
+	{
+		return self.stream.flush();
+	}
 }
 
 struct ImapWorkBudget
@@ -477,12 +520,15 @@ impl ImapProxy
 		return Ok(());
 	}
 
-	fn connection_get(&self, operation: &'static str) -> Result<(Session<Connection>, bool), ImapError>
+	fn connection_get(&self, operation: &'static str) -> Result<(Session<BoundedImapStream<Connection>>, bool), ImapError>
 	{
 		let isGmail = self.config.isGmail();
 		let connection = self.destination.connection_get()
 			.map_err(|error| ImapError::fromImapAt(error,operation,"connection",None))?;
-		let mut client = imap::Client::new(connection);
+		let mut client = imap::Client::new(BoundedImapStream {
+			stream: connection,
+			remainingBytes: ImapLimits::OPERATION_RESPONSE_MAXIMUM_BYTES,
+		});
 		client.read_greeting()
 			.map_err(|error| ImapError::fromImapAt(error,operation,"greeting",None))?;
 		let session = client
@@ -493,7 +539,7 @@ impl ImapProxy
 
 	fn mailboxes_get(
 		&self,
-		session: &mut Session<Connection>,
+		session: &mut Session<BoundedImapStream<Connection>>,
 		isGmail: bool,
 		operation: &'static str,
 	) -> Result<Vec<BoxName>, ImapError>
@@ -1581,6 +1627,16 @@ mod tests
 			raw.push_str(&format!("cOnTent-Type: multipart/mixed; boundary=b{level}x\r\n\r\n--b{level}x\r\n"));
 		}
 		return raw + "\r\nend";
+	}
+
+	#[test]
+	fn imapStream_stopsAnEndlessResponse()
+	{
+		let mut stream = BoundedImapStream {stream: std::io::repeat(b'a'),remainingBytes: 100_000};
+		let mut received = Vec::new();
+
+		assert!(stream.read_to_end(&mut received).is_err());
+		assert_eq!(received.len(),100_000);
 	}
 
 	#[test]

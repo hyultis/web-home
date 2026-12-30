@@ -1,7 +1,7 @@
 use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::Response;
-use tower_sessions::{MemoryStore, Session, SessionManagerLayer};
+use tower_sessions::{Session, SessionManagerLayer, SessionStore};
 
 pub const PROXY_CACHE_DIR: &str = crate::api::proxys::proxy_cache::CACHE_DIR;
 
@@ -15,7 +15,7 @@ pub fn traceFrontLog_enabled(configured: bool, production: bool) -> bool
 	return crate::api::Htrace::TraceRuntimePolicy::enabled_get(configured,production);
 }
 
-pub fn sessionLayer_get() -> SessionManagerLayer<MemoryStore>
+pub fn sessionLayer_get() -> SessionManagerLayer<impl SessionStore + Clone>
 {
 	return crate::api::login::session::SessionCookie::layer_get();
 }

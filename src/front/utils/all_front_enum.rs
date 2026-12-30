@@ -17,6 +17,7 @@ pub enum AllFrontErrorEnum
 	AI_INBOX_INVALID,
 	MODULE_OUTDATED,
 	MODULE_NOTEXIST,
+	MODULE_QUOTA_REACHED,
 }
 
 impl From<ModuleApiError> for AllFrontErrorEnum
@@ -27,6 +28,7 @@ impl From<ModuleApiError> for AllFrontErrorEnum
 		{
 			ModuleApiError::AUTH_REQUIRED => Self::SESSION_EXPIRED,
 			ModuleApiError::NOT_FOUND => Self::MODULE_NOTEXIST,
+			ModuleApiError::QUOTA_REACHED => Self::MODULE_QUOTA_REACHED,
 			ModuleApiError::SERVER_ERROR => Self::SERVER_ERROR,
 		};
 	}

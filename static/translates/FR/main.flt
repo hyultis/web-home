@@ -40,8 +40,9 @@ FRONTERROR_CRYPTO_DECRYPT_FAILED = Les données stockées n'ont pas pu être dé
 FRONTERROR_AI_CONFIG_INVALID = La configuration IA chiffrée est invalide et n'a pas été chargée
 FRONTERROR_AI_CHAT_INVALID = L'historique chiffré du chat IA est invalide et n'a pas été chargé
 FRONTERROR_AI_INBOX_INVALID = Les alertes et actions IA chiffrées sont invalides et n'ont pas été chargées
-FRONTERROR_MODULE_OUTDATED = Le module est plus vieux que la version serveur
+FRONTERROR_MODULE_OUTDATED = Une version plus récente existe sur le serveur. Vos changements n'ont pas été enregistrés
 FRONTERROR_MODULE_NOTEXIST = Le module n'existe pas
+FRONTERROR_MODULE_QUOTA_REACHED = Limite de stockage du compte atteinte. Vos changements n'ont pas été enregistrés
 
 #front utility
 FRONTUI_VALID = Valider
